@@ -14,19 +14,11 @@ import pathlib
 import pytest
 
 from ashby.formatting import accessor_paths
-from ashby.handlers import _LIST_FORMATS, _RECORD_FORMATS, _SIMPLE
+from ashby.handlers import _LIST_FORMATS, _RECORD_FORMATS
+from ashby.tools import _CATALOG, LOCAL_FILE_TOOLS, ROUTES
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = json.loads((REPO_ROOT / "openapi.json").read_text())
-
-# Endpoints read by the formatted tools whose handler lives in _SPECIAL.
-SPECIAL_ENDPOINTS = {
-    "get_custom_field": "/customField.info",
-    "list_jobs": "/job.list",
-    "list_custom_fields": "/customField.list",
-    "list_all_candidates": "/candidate.list",
-    "list_sources": "/source.list",
-}
 
 
 def _deref(node):
@@ -51,32 +43,26 @@ def _deref(node):
     return node
 
 
-def _properties(schema, acc=None, depth=0):
-    """Union of `properties` across allOf / oneOf / anyOf branches."""
-    acc = {} if acc is None else acc
-    schema = _deref(schema)
-    if not isinstance(schema, dict) or depth > 8:
-        return acc
-    for key, value in (schema.get("properties") or {}).items():
-        acc.setdefault(key, value)
-    for combinator in ("allOf", "oneOf", "anyOf"):
-        for branch in schema.get(combinator, []):
-            _properties(branch, acc, depth + 1)
-    return acc
+def _variants(node, depth=0):
+    """Visit union and intersection branches for request and response checks."""
+    schema = _deref(node)
+    yield schema
+    if depth < 8:
+        for key in ("allOf", "oneOf", "anyOf"):
+            for child in schema.get(key, ()):
+                yield from _variants(child, depth + 1)
 
 
-def _items(schema, depth=0):
-    schema = _deref(schema)
-    if not isinstance(schema, dict) or depth > 8:
-        return None
-    if "items" in schema:
-        return schema["items"]
-    for combinator in ("allOf", "oneOf", "anyOf"):
-        for branch in schema.get(combinator, []):
-            found = _items(branch, depth + 1)
-            if found is not None:
-                return found
-    return None
+def _properties(schema):
+    props = {}
+    for variant in _variants(schema):
+        for name, field in variant.get("properties", {}).items():
+            props.setdefault(name, field)
+    return props
+
+
+def _items(schema):
+    return next((node["items"] for node in _variants(schema) if "items" in node), None)
 
 
 def _results_schema(endpoint):
@@ -107,19 +93,15 @@ def _resolves(schema, path):
     return True
 
 
-def _endpoint(tool):
-    return _SIMPLE[tool][0] if tool in _SIMPLE else SPECIAL_ENDPOINTS[tool]
-
-
 def _cases():
     for tool, (_title, columns) in _LIST_FORMATS.items():
-        item = _items(_results_schema(_endpoint(tool)))
+        item = _items(_results_schema(ROUTES[tool].endpoint))
         assert item is not None, f"{tool}: results is not an array in the spec"
         for column in columns:
             for path in accessor_paths(column[1]):
                 yield pytest.param(item, path, id=f"{tool}:{column[0]}={path}")
     for tool, fmt in _RECORD_FORMATS.items():
-        record = _results_schema(_endpoint(tool))
+        record = _results_schema(ROUTES[tool].endpoint)
         for path in accessor_paths(fmt.title):
             yield pytest.param(record, path, id=f"{tool}:<title>={path}")
         for column in fmt.fields:
@@ -153,15 +135,6 @@ LOCAL_FIELDS = {
     "list_all_candidates": {"countOnly"},
     "list_application_feedback": {"fields"},
 }
-SPECIAL_ENDPOINTS.update({"list_hiring_team_roles": "/hiringTeamRole.list"})
-
-
-def _variants(node):
-    schema = _deref(node)
-    yield schema
-    for combinator in ("anyOf", "allOf", "oneOf"):
-        for child in schema.get(combinator, []):
-            yield from _variants(child)
 
 
 def _compare_request(client, upstream, path):
@@ -201,22 +174,18 @@ def _compare_request(client, upstream, path):
 def _input_cases():
     from copy import deepcopy
 
-    from ashby.handlers import _UPLOADS
-    from ashby.tools import _CATALOG
-
     for tool in _CATALOG:
         name = tool.name
         schema = deepcopy(tool.inputSchema)
         if name in {"get_job_funnel", "get_outreach_context"}:
             # These compose existing reads and have dedicated wire tests.
             continue
-        if name in _UPLOADS:
-            endpoint, part = _UPLOADS[name]
+        endpoint = ROUTES[name].endpoint
+        if name in LOCAL_FILE_TOOLS:
+            part = ROUTES[name].upload
             description = SPEC["paths"][endpoint]["post"]["description"]
             assert "multipart/form-data" in description and f"`{part}`" in description
             schema["properties"].pop("file_path")
-        else:
-            endpoint = _endpoint(name)
         for field in LOCAL_FIELDS.get(name, set()):
             schema["properties"].pop(field)
         if name == "list_hiring_team_roles":
@@ -235,11 +204,9 @@ def test_advertised_request_matches_upstream(schema, endpoint):
 
 
 def test_feedback_projection_only_offers_published_fields():
-    from ashby.tools import _CATALOG
-
     feedback = next(t for t in _CATALOG if t.name == "list_application_feedback")
     offered = feedback.inputSchema["properties"]["fields"]["items"]["enum"]
-    actual = _properties(_items(_results_schema(_endpoint(feedback.name))))
+    actual = _properties(_items(_results_schema(ROUTES[feedback.name].endpoint)))
     assert set(offered) <= set(actual)
 
 
@@ -247,3 +214,9 @@ def test_ashby_version_matches_snapshot():
     from ashby.client import API_VERSION
 
     assert SPEC["info"]["version"] == API_VERSION
+
+
+def test_snapshot_contains_transitive_closure_of_routes():
+    from scripts.refresh_openapi import snapshot
+
+    assert snapshot(SPEC) == SPEC

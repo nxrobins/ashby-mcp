@@ -1,16 +1,4 @@
-"""MCP server wiring — creates the Server instance, registers the tool
-list and the tool dispatcher, and dispatches run() to the right transport.
-
-Entry point is `ashby.main` (the `ashby-mcp` console script), which calls
-`run()` below. This module uses relative imports and is not runnable as a
-standalone script.
-
-The heavy lifting lives in sibling modules:
-  - tools.py      — tool schemas (what LLMs see)
-  - handlers.py   — tool dispatcher (what runs)
-  - client.py     — Ashby HTTP client
-  - transport.py  — stdio / HTTP+SSE transports
-"""
+"""MCP entry points. Discovery and dispatch share the current session policy."""
 
 import json
 import logging
@@ -46,11 +34,7 @@ async def handle_list_tools():
 
 @server.call_tool(validate_input=False)
 async def handle_call_tool(name: str, arguments: dict):
-    # A failed call raises `ToolError` out of this handler on purpose. The
-    # SDK (every mcp 1.x release) turns an exception raised here into
-    # `CallToolResult(isError=True)` carrying `str(exc)`; catching it and
-    # returning the message as content would make the failure look like a
-    # success to the client (`isError: false`).
+    # Let the SDK turn sanitized ToolError exceptions into isError=True results.
     content = await dispatch(name, arguments)
     if output_format() == "json":
         return content, json.loads(content[0].text)
@@ -58,11 +42,6 @@ async def handle_call_tool(name: str, arguments: dict):
 
 
 async def run() -> None:
-    """Dispatch to stdio (default) or http transport based on MCP_TRANSPORT.
-
-    Port selection for HTTP mode tries MCP_PORT first, then PORT (the
-    convention used by Render, Heroku, Fly, Railway, etc.), then 8000.
-    """
     policy.validate_settings()
     logging.getLogger("ashby").setLevel(logging.INFO)
     # The SDK logs raw session IDs and validation errors, including untrusted input.

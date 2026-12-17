@@ -90,7 +90,7 @@ For uploads, also configure `ASHBY_UPLOAD_DIR` as an absolute, dedicated staging
 | --- | --- |
 | Python | 3.10+ with CI on 3.10 and 3.11. Render uses 3.11. |
 | MCP Python SDK | 1.30.0 through 1.x. Stdio and HTTP/SSE. |
-| Ashby | `Ashby-Version: 2026-01-01`, matching the [published OpenAPI snapshot](https://developers.ashbyhq.com/openapi/ashby-api.json) in [openapi.json](openapi.json) |
+| Ashby | `Ashby-Version: 2026-01-01`, with a [local snapshot](openapi.json) of the endpoints used by this connector |
 | Operator CLI and staged files | Unix controlling terminal and directory file descriptor support |
 
 ```bash
@@ -105,7 +105,19 @@ uvx --from dist/*.whl ashby-mcp </dev/null
 
 The wheel smoke check resolves compatible dependency ranges. Use the frozen checkout for repeatable deployments. The default suite uses synthetic data and loopback servers. To deliberately exercise read-only live checks, export a dedicated sandbox `ASHBY_TEST_API_KEY` through your secret manager and run `uv run --no-sync pytest --live -m live`. [Model evaluations](evals/README.md) are separate and billable.
 
-[CI](.github/workflows/ci.yml) checks the lock, installation, lint, tests and all locked dependency groups. A weekly and manual job checks the published schema separately. To refresh, download the source above, confirm the target API version, format it as two-space UTF-8 JSON and run `tests/test_spec_alignment.py` before reviewing changes. Keep the tool catalog, routing, permissions, field selection and wire tests in sync.
+[CI](.github/workflows/ci.yml) checks the lock, installation, lint, tests and all locked dependency groups. A weekly and manual job also checks the published schema.
+
+### Change a tool
+
+[The catalog](src/ashby/catalog.yaml) defines each tool's route, effect, input schema, help text and Markdown fields. Shared YAML anchors cover pagination, nested inputs and common columns. The server loads this bundled file once. It closes input objects to unexpected fields and uses the declared effect for MCP annotations and retry policy. Only `read` allows retries. Keep the HTTP wire examples independent of the catalog and review role restrictions and output fields whenever a route changes.
+
+[The snapshot](openapi.json) keeps every referenced endpoint and its transitive schema dependencies for offline testing. Use the [full published specification](https://developers.ashbyhq.com/openapi/ashby-api.json) to discover new endpoints. After changing a route or upgrading the API version, refresh and review the local snapshot.
+
+```bash
+curl -fsSL https://developers.ashbyhq.com/openapi/ashby-api.json -o /tmp/ashby-api.json
+uv run --frozen python scripts/refresh_openapi.py /tmp/ashby-api.json
+uv run --frozen pytest tests/test_spec_alignment.py
+```
 
 Before a release, update the package version and lock, review [notices](NOTICE.md), run CI and tag the reviewed commit `vX.Y.Z`. Record the full SHA alongside deployment settings. Upgrade by repeating the frozen installation at that SHA and running the reporting smoke check. To roll back, restore the last approved SHA and compatible settings, rebuild from its lockfile and repeat verification. Keep writes disabled throughout rollback.
 

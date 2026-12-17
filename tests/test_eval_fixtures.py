@@ -1,41 +1,22 @@
-"""The synthetic eval workspace must carry every field the formatter reads,
-in the shapes Ashby actually returns. Otherwise evals pass on data that
-production never produces, which is exactly how the markdown columns
-drifted in the first place.
-
-workspace.py is loaded by path so the check doesn't import the evals
-package (whose __init__ loads `.env`).
-"""
-
-import importlib.util
-import pathlib
+"""Check every rendered field against the synthetic workspace."""
 
 import pytest
 
 from ashby.formatting import get_value
-from ashby.handlers import _CANDIDATE_COLS, _JOB_COLS, _LIST_FORMATS, _RECORD_FORMATS
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-
-def _load_workspace():
-    path = REPO_ROOT / "evals" / "workspace.py"
-    spec = importlib.util.spec_from_file_location("eval_workspace", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-WS = _load_workspace()
+from ashby.handlers import _LIST_FORMATS, _RECORD_FORMATS
+from evals import workspace as WS
 
 DATASETS = {
-    "candidates": (WS.CANDIDATES, [*_CANDIDATE_COLS, *_RECORD_FORMATS["get_candidate"].fields]),
+    "candidates": (
+        WS.CANDIDATES,
+        [*_LIST_FORMATS["list_candidates"][1], *_RECORD_FORMATS["get_candidate"].fields],
+    ),
     "jobs": (
         [
             {**j, "location": WS.LOCATIONS[j["locationId"]], "openings": [{"id": "opening"}]}
             for j in WS.JOBS
         ],
-        [*_JOB_COLS, *_RECORD_FORMATS["get_job"].fields],
+        [*_LIST_FORMATS["list_jobs"][1], *_RECORD_FORMATS["get_job"].fields],
     ),
     "applications": (
         [{**a, "openings": [{"id": "opening"}]} for a in WS.APPLICATIONS],

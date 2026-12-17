@@ -199,3 +199,17 @@ async def test_explicit_search_limit_is_marked_incomplete(httpx_mock, call_tool)
     respond(httpx_mock, [{"id": "c"}])
     results = await call_tool("search_candidates", {"name": "A", "limit": 1})
     assert results["truncated"]
+
+
+async def test_funnel_refuses_to_publish_totals_past_page_cap(httpx_mock):
+    respond(httpx_mock, [{"id": "a", "job": {"id": "j"}}])
+    for i in range(10):
+        respond(
+            httpx_mock,
+            [{"id": str(i), "stageId": "s"}],
+            moreDataAvailable=True,
+            nextCursor=str(i + 1),
+        )
+    with pytest.raises(ToolError, match="Incomplete report"):
+        await dispatch("get_job_funnel", {"jobId": "j"})
+    assert len(httpx_mock.get_requests()) == 11

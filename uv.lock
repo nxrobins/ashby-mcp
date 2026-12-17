@@ -586,6 +586,7 @@ dependencies = [
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "python-dotenv" },
+    { name = "pyyaml" },
     { name = "starlette" },
     { name = "uvicorn" },
 ]
@@ -599,7 +600,6 @@ dev = [
 ]
 evals = [
     { name = "anthropic" },
-    { name = "pyyaml" },
 ]
 
 [package.metadata]
@@ -609,6 +609,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "mcp", specifier = ">=1.30.0,<2" },
     { name = "python-dotenv" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "starlette", specifier = ">=0.27" },
     { name = "uvicorn", specifier = ">=0.23" },
 ]
@@ -620,10 +621,7 @@ dev = [
     { name = "pytest-httpx", specifier = ">=0.30" },
     { name = "ruff", specifier = ">=0.15" },
 ]
-evals = [
-    { name = "anthropic", specifier = ">=0.39" },
-    { name = "pyyaml", specifier = ">=6.0" },
-]
+evals = [{ name = "anthropic", specifier = ">=0.39" }]
 
 [[package]]
 name = "packaging"

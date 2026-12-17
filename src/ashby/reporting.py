@@ -6,6 +6,7 @@ from datetime import datetime
 from async_timeout import timeout
 
 from .client import ashby_client
+from .tools import ROUTES
 
 
 class ToolError(Exception):
@@ -41,7 +42,7 @@ def public_notes(rows: list[dict]) -> list[dict]:
 async def outreach(arguments: dict) -> dict:
     candidate_id = arguments["candidateId"]
     payload = await ashby_client._make_request(
-        "/candidate.info", {"id": candidate_id}, read_only=True
+        ROUTES["get_candidate"].endpoint, {"id": candidate_id}, read_only=True
     )
     candidate = check_result(payload, listing=False)["results"]
     if (
@@ -50,7 +51,9 @@ async def outreach(arguments: dict) -> dict:
         or payload.get("warnings")
     ):
         raise ToolError("Contact blocked or status unverified. Do not draft or send outreach.")
-    notes = await page("/candidate.listNotes", {"candidateId": candidate_id, "limit": 10})
+    notes = await page(
+        ROUTES["list_candidate_notes"].endpoint, {"candidateId": candidate_id, "limit": 10}
+    )
     return {
         "success": True,
         "results": {
@@ -69,22 +72,31 @@ async def outreach(arguments: dict) -> dict:
     }
 
 
-async def _rows(endpoint: str, filters: dict):
+async def pages(endpoint: str, filters: dict, max_pages: int):
+    """Traverse complete pages. Each caller decides how to handle its own cap."""
     seen = set()
     body = {**filters, "limit": 100}
-    for _ in range(10):
+    for _ in range(max_pages):
         response = await page(endpoint, body)
+        if response.get("moreDataAvailable"):
+            cursor = response["nextCursor"]
+            if cursor in seen:
+                raise ToolError("Repeated cursor. Results are incomplete.")
+            seen.add(cursor)
+            body["cursor"] = cursor
+        yield response
+        if not response.get("moreDataAvailable"):
+            return
+
+
+async def _rows(name: str, filters: dict):
+    async for response in pages(ROUTES[name].endpoint, filters, 10):
         if response.get("warnings"):
             raise ToolError("Ashby warned about partial data. Verify before reporting.")
         for row in response["results"]:
             yield row
         if not response.get("moreDataAvailable"):
             return
-        cursor = response["nextCursor"]
-        if cursor in seen:
-            raise ToolError("Incomplete history. Cursor repeated.")
-        seen.add(cursor)
-        body["cursor"] = cursor
     raise ToolError("Incomplete report. Narrow the date interval.")
 
 
@@ -101,7 +113,7 @@ async def funnel(arguments: dict) -> dict:
     totals = Counter()
     groups = {}
     async with timeout(90):
-        async for app in _rows("/application.list", arguments):
+        async for app in _rows("list_applications", arguments):
             aid = app.get("id")
             if not aid or aid in applications or app.get("job", {}).get("id") != arguments["jobId"]:
                 raise ToolError(
@@ -115,7 +127,7 @@ async def funnel(arguments: dict) -> dict:
             totals[source_id] += 1
             stages = set()
             events = set()
-            async for event in _rows("/application.listHistory", {"applicationId": aid}):
+            async for event in _rows("list_application_history", {"applicationId": aid}):
                 stage = event.get("stageId")
                 if not stage or not event.get("id") or event["id"] in events:
                     raise ToolError("Incomplete or duplicate history. No totals available.")

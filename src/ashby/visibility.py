@@ -26,43 +26,28 @@ _SUMMARIES = {
     "primaryLocation",
     "interview",
 }
-_METADATA = {
-    "success",
-    "nextCursor",
-    "syncToken",
-    "moreDataAvailable",
-    "truncated",
-    "total",
-    "filteredBy",
-    "nextOptionOffset",
-    "withheldNotes",
-    "warnings",
-    "results",
-}
+_SUMMARY_FIELDS = {"id", "name", "title", "text", "locationSummary", "isRemote", "type"}
+_METADATA = frozenset(
+    "success nextCursor syncToken moreDataAvailable truncated total filteredBy "
+    "nextOptionOffset withheldNotes warnings results".split()
+)
+
+
+def _scalars(row, allowed):
+    return {k: v for k, v in row.items() if k in allowed and not isinstance(v, (dict, list))}
 
 
 def _report_row(row: dict) -> dict:
-    result = {
-        k: v for k, v in row.items() if k in _REPORT_FIELDS and not isinstance(v, (dict, list))
-    }
+    result = _scalars(row, _REPORT_FIELDS)
     for key in _SUMMARIES:
-        nested = row.get(key)
-        if isinstance(nested, dict):
-            result[key] = {
-                k: v
-                for k, v in nested.items()
-                if k in {"id", "name", "title", "text", "locationSummary", "isRemote", "type"}
-                and not isinstance(v, (dict, list))
-            }
+        if isinstance(nested := row.get(key), dict):
+            result[key] = _scalars(nested, _SUMMARY_FIELDS)
     for key, allowed in (
         ("selectableValues", {"label", "value", "isArchived"}),
         ("openings", {"id", "openingState"}),
     ):
         if isinstance(row.get(key), list):
-            result[key] = [
-                {k: v for k, v in item.items() if k in allowed and not isinstance(v, (dict, list))}
-                for item in row[key]
-            ]
+            result[key] = [_scalars(item, allowed) for item in row[key]]
     return result
 
 

@@ -1,18 +1,4 @@
-"""LLM-friendly output formatting.
-
-Ashby's JSON responses are verbose — lots of metadata the LLM doesn't
-need for most decisions. These helpers render results as compact
-markdown tables (for lists) or labeled sections (for single records)
-that cost fewer tokens and read more naturally in a chat transcript.
-
-Accessors are dotted paths into Ashby's response objects, or callables
-decorated with `@reads(...)` naming the paths they touch. Both kinds are
-checked against `openapi.json` by tests/test_spec_alignment.py, so a
-column can't quietly point at a field Ashby never returns.
-
-Set `ASHBY_OUTPUT=json` to opt into policy-filtered JSON (useful for tests or
-programmatic consumers).
-"""
+"""Markdown tables, records and JSON for policy-filtered results."""
 
 import json
 import os
@@ -57,33 +43,27 @@ def output_format() -> str:
 
 
 def get_value(obj: Any, accessor: Accessor, default: Any = "—") -> Any:
-    """Read a nested value from `obj` via a dotted path or callable.
-
-    `"a.b.0.c"` walks dicts by key and lists by index. Missing keys,
-    out-of-range indices, and None values all return `default`.
-    """
+    """Resolve a dotted path (including list indices) or a computed value."""
     if obj is None:
         return default
     if callable(accessor):
         try:
-            v = accessor(obj)
+            obj = accessor(obj)
         except Exception:
+            # Optional computed fields must not suppress the rest of the record.
             return default
-        return default if v is None or v == "" else v
-    cur: Any = obj
-    for part in accessor.split("."):
-        if isinstance(cur, dict):
-            cur = cur.get(part)
-        elif isinstance(cur, list):
-            try:
-                cur = cur[int(part)]
-            except (ValueError, IndexError, TypeError):
+    else:
+        for part in accessor.split("."):
+            if isinstance(obj, list):
+                try:
+                    obj = obj[int(part)]
+                except (IndexError, ValueError):
+                    return default
+            elif isinstance(obj, dict):
+                obj = obj.get(part)
+            else:
                 return default
-        else:
-            return default
-        if cur is None:
-            return default
-    return default if cur is None or cur == "" else cur
+    return default if obj is None or obj == "" else obj
 
 
 def _scalar(v: Any) -> str:
@@ -96,14 +76,7 @@ def _scalar(v: Any) -> str:
 
 
 def _cell(v: Any, max_len: int = TABLE_CELL_CHARS, max_list_items: int = 3) -> str:
-    """Render a Python value as a single markdown cell.
-
-    `max_len` caps the output. Tables pass the default 60 (a cell that
-    wraps into multiple visual lines is harder to scan than one that gets
-    a `…` truncation). Records pass a much larger value because long-form
-    fields (notes, summaries, multi-name lists) are the point of a record
-    view. Lists show the first `max_list_items` entries.
-    """
+    """Bound long text and list previews, then escape table delimiters."""
     if isinstance(v, list):
         if not v:
             return "—"
@@ -119,7 +92,7 @@ def _cell(v: Any, max_len: int = TABLE_CELL_CHARS, max_list_items: int = 3) -> s
 
 
 def _column(column: Column) -> tuple[str, Accessor, int]:
-    header, accessor = column[0], column[1]
+    header, accessor = column[:2]
     width = column[2] if len(column) > 2 else TABLE_CELL_CHARS
     return header, accessor, width
 
@@ -186,17 +159,7 @@ def format_record(
     *,
     hide: Sequence[str] = (),
 ) -> str:
-    """Format a single Ashby record as a labeled markdown section.
-
-    The configured `fields` come first, with friendly labels. Every other
-    top-level key of the record follows under its raw name as compact
-    JSON, so expanded sub-objects (`openings`, `applicationFormSubmissions`,
-    `location`) and fields added to the API later are never silently
-    dropped. `hide` names keys that are pure noise for the caller.
-
-    Records get a much larger per-field budget than table cells (1200
-    chars, 20 list items) — they're used to inspect ONE entity in depth.
-    """
+    """Format configured fields first, then include unconsumed expansions by key."""
     if not isinstance(record, dict):
         return json.dumps(record, indent=2)
     title = get_value(record, title_accessor, default=str(record.get("id", "Record")))
@@ -206,14 +169,12 @@ def format_record(
         heading += f" (`{rid}`)"
     lines = [heading, ""]
     consumed: set[str] = {"id", *hide}
-    for path in accessor_paths(title_accessor):
-        consumed.add(path.split(".")[0])
+    consumed.update(path.split(".")[0] for path in accessor_paths(title_accessor))
     for column in fields:
         label, acc = column[:2]
         width = column[2] if len(column) > 2 else RECORD_FIELD_CHARS
         lines.append(f"- **{label}**: {_record_cell(get_value(record, acc), width)}")
-        for path in accessor_paths(acc):
-            consumed.add(path.split(".")[0])
+        consumed.update(path.split(".")[0] for path in accessor_paths(acc))
     for key in sorted(k for k in record if k not in consumed):
         value = record[key]
         if value is None or value == "" or value == [] or value == {}:

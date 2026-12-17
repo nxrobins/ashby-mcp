@@ -13,7 +13,6 @@ import mcp.types as types
 from . import approvals, policy
 from .client import AshbyAPIError, ashby_client, response_diagnostics
 from .formatting import (
-    RECORD_FIELD_CHARS,
     Accessor,
     Column,
     format_json,
@@ -22,98 +21,18 @@ from .formatting import (
     output_format,
     reads,
 )
-from .reporting import ToolError, check_result, funnel, outreach, page
+from .reporting import ToolError, check_result, funnel, outreach, pages
 from .tools import (
     ALL_TOOL_NAMES,
-    LOCAL_FILE_TOOLS,
+    DEFINITIONS,
     READ_ONLY_TOOLS,
+    ROUTES,
     tool_blocked_reason,
     validate_arguments,
 )
 from .visibility import visible
 
 logger = logging.getLogger("ashby.handlers")
-
-
-# ---------------------------------------------------------------------------
-# Tool routes
-# ---------------------------------------------------------------------------
-
-
-_SIMPLE: dict[str, tuple[str, str]] = {
-    "list_application_history": ("/application.listHistory", "Stage history"),
-    "list_archive_reasons": ("/archiveReason.list", "Archive reasons"),
-    "list_locations": ("/location.list", "Locations"),
-    "list_departments": ("/department.list", "Departments"),
-    "list_users": ("/user.list", "Users"),
-    # Candidates
-    "create_candidate": ("/candidate.create", "Created candidate"),
-    "search_candidates": ("/candidate.search", "Search results"),
-    "list_candidates": ("/candidate.list", "Candidate list"),
-    "get_candidate": ("/candidate.info", "Candidate"),
-    "update_candidate": ("/candidate.update", "Updated candidate"),
-    "add_candidate_tag": ("/candidate.addTag", "Tag added"),
-    "list_candidate_tags": ("/candidateTag.list", "Candidate tags"),
-    "add_candidate_to_project": ("/candidate.addProject", "Project added"),
-    "create_candidate_note": ("/candidate.createNote", "Note created"),
-    "list_candidate_notes": ("/candidate.listNotes", "Candidate notes"),
-    "list_candidate_client_info": ("/candidate.listClientInfo", "Candidate client info"),
-    "anonymize_candidate": ("/candidate.anonymize", "Anonymized"),
-    # Projects
-    "get_project": ("/project.info", "Project"),
-    "list_projects": ("/project.list", "Projects"),
-    "search_projects": ("/project.search", "Project search results"),
-    # Custom fields
-    "create_custom_field": ("/customField.create", "Custom field created"),
-    "set_custom_field_value": ("/customField.setValue", "Custom field value set"),
-    # Jobs
-    "create_job": ("/job.create", "Created job"),
-    "search_jobs": ("/job.search", "Job search results"),
-    "get_job": ("/job.info", "Job"),
-    "update_job": ("/job.update", "Job updated"),
-    "set_job_status": ("/job.setStatus", "Job status set"),
-    # Applications
-    "create_application": ("/application.create", "Created application"),
-    "list_applications": ("/application.list", "Applications"),
-    "get_application": ("/application.info", "Application"),
-    "update_application": ("/application.update", "Application updated"),
-    "change_application_stage": ("/application.changeStage", "Stage changed"),
-    "change_application_source": ("/application.changeSource", "Source changed"),
-    "transfer_application": ("/application.transfer", "Application transferred"),
-    "add_application_hiring_team_member": (
-        "/application.addHiringTeamMember",
-        "Hiring team member added",
-    ),
-    "remove_application_hiring_team_member": (
-        "/application.removeHiringTeamMember",
-        "Hiring team member removed",
-    ),
-    # Interviews
-    "get_interview": ("/interview.info", "Interview"),
-    "list_interviews": ("/interview.list", "Interviews"),
-    "create_interview_schedule": ("/interviewSchedule.create", "Interview scheduled"),
-    "list_interview_schedules": ("/interviewSchedule.list", "Interview schedules"),
-    "update_interview_schedule": ("/interviewSchedule.update", "Interview schedule updated"),
-    "cancel_interview_schedule": ("/interviewSchedule.cancel", "Interview schedule cancelled"),
-    "list_interview_events": ("/interviewEvent.list", "Interview events"),
-    "list_interview_plans": ("/interviewPlan.list", "Interview plans"),
-    "list_interview_stages": ("/interviewStage.list", "Interview stages"),
-    "get_interview_stage": ("/interviewStage.info", "Interview stage"),
-    "list_interview_stage_groups": ("/interviewStageGroup.list", "Interview stage groups"),
-    "list_application_feedback": ("/applicationFeedback.list", "Application feedback"),
-}
-
-
-# ---------------------------------------------------------------------------
-# Output formatting — per-tool column maps feed formatting.py to turn
-# verbose Ashby JSON into compact markdown tables (for lists) or labeled
-# sections (for single records). Tools without a map fall back to JSON.
-# Set ASHBY_OUTPUT=json to disable formatting entirely.
-#
-# Every dotted path below is checked against openapi.json by
-# tests/test_spec_alignment.py; callables declare what they read with
-# @reads so the same test covers them.
-# ---------------------------------------------------------------------------
 
 
 @reads("socialLinks")
@@ -166,10 +85,6 @@ def _custom_field_lines(key: str) -> Callable[[dict], list[str]]:
     return entries
 
 
-_custom_fields = _custom_field_lines("customFields")
-_custom_field_entries = _custom_field_lines("customFieldEntries")
-
-
 @reads("selectableValues")
 def _selectable_values(record: dict) -> list[str]:
     return [
@@ -186,11 +101,6 @@ def _candidate_location(record: dict) -> str | None:
 @reads("descriptionPlain")
 def _project_description(record: dict) -> str | None:
     return record.get("descriptionPlain") or record.get("description")
-
-
-@reads("location")
-def _location_details(record: dict) -> dict | None:
-    return record.get("location")
 
 
 @reads("hiringTeam")
@@ -217,365 +127,70 @@ def _interviewer_count(record: dict) -> int:
     return len(record.get("interviewerUserIds") or [])
 
 
-_CANDIDATE_COLS: Sequence[Column] = [
-    ("id", "id"),
-    ("name", "name"),
-    ("position", "position"),
-    ("company", "company"),
-    ("school", "school"),
-    ("linkedin", _linkedin),
-    ("email", "primaryEmailAddress.value"),
-    ("source", "source.title"),
-    ("created", "createdAt"),
-    ("doNotContact", "doNotContact"),
-]
-
-_JOB_COLS: Sequence[Column] = [
-    ("id", "id"),
-    ("title", "title"),
-    ("status", "status"),
-    ("employment", "employmentType"),
-    ("location", _job_location),
-    ("department_id", "departmentId"),
-    ("updated", "updatedAt"),
-    ("location_id", "locationId"),
-    ("openings", "openings", 320),
-]
-
-# /job.search has no `expand`, so the location object never appears there.
-_JOB_SEARCH_COLS: Sequence[Column] = [
-    ("id", "id"),
-    ("title", "title"),
-    ("status", "status"),
-    ("employment", "employmentType"),
-    ("location_id", "locationId"),
-    ("department_id", "departmentId"),
-    ("updated", "updatedAt"),
-]
-
-_PROJECT_COLS: Sequence[Column] = [
-    ("id", "id"),
-    ("title", "title"),
-    ("archived", "isArchived"),
-    ("confidential", "confidential"),
-]
-
-_LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
-    "list_application_history": (
-        "Stage history",
-        [
-            ("id", "id"),
-            ("stage_id", "stageId"),
-            ("stage", "title"),
-            ("entered", "enteredStageAt"),
-            ("left", "leftStageAt"),
-            ("order", "stageNumber"),
-        ],
-    ),
-    "list_archive_reasons": (
-        "Archive reasons",
-        [("id", "id"), ("reason", "text"), ("type", "reasonType"), ("archived", "isArchived")],
-    ),
-    "list_locations": (
-        "Locations",
-        [("id", "id"), ("name", "name"), ("remote", "isRemote"), ("archived", "isArchived")],
-    ),
-    "list_departments": (
-        "Departments",
-        [("id", "id"), ("team", "name"), ("archived", "isArchived")],
-    ),
-    "list_users": (
-        "Users",
-        [
-            ("id", "id"),
-            ("first", "firstName"),
-            ("last", "lastName"),
-            ("email", "email"),
-            ("enabled", "isEnabled"),
-        ],
-    ),
-    "list_candidates": ("Candidates", _CANDIDATE_COLS),
-    "list_all_candidates": ("All candidates", _CANDIDATE_COLS),
-    "search_candidates": ("Candidate search results", _CANDIDATE_COLS),
-    "list_jobs": ("Jobs", _JOB_COLS),
-    "search_jobs": ("Job search results", _JOB_SEARCH_COLS),
-    "list_applications": (
-        "Applications",
-        [
-            ("id", "id"),
-            ("candidate_id", "candidate.id"),
-            ("candidate", "candidate.name"),
-            # Application.candidate is a summary (id, name, primary email /
-            # phone) — position, company and school need get_candidate.
-            ("email", "candidate.primaryEmailAddress.value"),
-            ("job", "job.title"),
-            ("stage", "currentInterviewStage.title"),
-            ("status", "status"),
-            ("archive_reason", "archiveReason.text"),
-            ("source", "source.title"),
-            ("created", "createdAt"),
-            ("job_id", "job.id"),
-            ("openings", "openings", 320),
-        ],
-    ),
-    "list_projects": ("Projects", _PROJECT_COLS),
-    "search_projects": ("Project search results", _PROJECT_COLS),
-    "list_sources": (
-        "Sources",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("type", "sourceType.title"),
-            ("archived", "isArchived"),
-        ],
-    ),
-    "list_candidate_tags": (
-        "Candidate tags",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("archived", "isArchived"),
-        ],
-    ),
-    "list_custom_fields": (
-        "Custom fields",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("type", "fieldType"),
-            ("object", "objectType"),
-            # The allowed values set_custom_field_value needs for select fields.
-            ("values", _selectable_values, 160),
-            ("archived", "isArchived"),
-        ],
-    ),
-    "list_interviews": (
-        "Interviews",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("debrief", "isDebrief"),
-            ("job_id", "jobId"),
-            ("archived", "isArchived"),
-        ],
-    ),
-    "list_interview_plans": (
-        "Interview plans",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("archived", "isArchived"),
-        ],
-    ),
-    "list_interview_stages": (
-        "Interview stages",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("type", "type"),
-            ("order", "orderInInterviewPlan"),
-            ("group_id", "interviewStageGroupId"),
-        ],
-    ),
-    "list_interview_stage_groups": (
-        "Interview stage groups",
-        [
-            ("id", "id"),
-            ("title", "title"),
-            ("order", "order"),
-            ("stage_type", "stageType"),
-        ],
-    ),
-    "list_interview_schedules": (
-        "Interview schedules",
-        [
-            ("id", "id"),
-            ("application_id", "applicationId"),
-            ("stage_id", "interviewStageId"),
-            ("status", "status"),
-            ("events", _event_count),
-        ],
-    ),
-    "list_interview_events": (
-        "Interview events",
-        [
-            ("id", "id"),
-            ("interview", "interview.title"),
-            ("start", "startTime"),
-            ("end", "endTime"),
-            ("interviewers", _interviewer_count),
-            ("interviewer_ids", "interviewerUserIds", 250),
-            ("feedback_submitted", "hasSubmittedFeedback"),
-            ("meeting", "meetingLink"),
-        ],
-    ),
-    "list_candidate_notes": (
-        "Candidate notes",
-        [
-            ("id", "id"),
-            ("created", "createdAt"),
-            ("author", "author.email"),
-            # The note text is the point of this tool — never cut it to a table cell.
-            ("private", "isPrivate"),
-            ("note", "content", RECORD_FIELD_CHARS),
-        ],
-    ),
-}
-
-
 @dataclass(frozen=True)
 class RecordFormat:
-    """How a single-object response is rendered: title, labeled fields, and
-    top-level keys to leave out. Anything else in the record is appended
-    under its raw key (see formatting.format_record)."""
-
     title: Accessor
     fields: Sequence[Column]
     hide: Sequence[str] = ()
 
 
-_RECORD_FORMATS: dict[str, RecordFormat] = {
-    "get_candidate": RecordFormat(
-        "name",
-        [
-            # Profile signals first so they're visible at a glance.
-            ("doNotContact", "doNotContact"),
-            ("position", "position"),
-            ("company", "company"),
-            ("school", "school"),
-            ("linkedin", _linkedin),
-            ("social_links", _social_links),
-            ("profile_url", "profileUrl"),
-            ("resume_id", "resumeFileHandle.id"),
-            ("resume_name", "resumeFileHandle.name"),
-            ("email", "primaryEmailAddress.value"),
-            ("emails", _emails),
-            ("phone", "primaryPhoneNumber.value"),
-            ("phones", _phones),
-            ("location", _candidate_location),
-            ("timezone", "timezone"),
-            ("source", "source.title"),
-            ("credited_to", "creditedToUser.email"),
-            ("tags", _tag_titles),
-            ("applications", "applicationIds"),
-            ("custom_fields", _custom_fields),
-            ("created", "createdAt"),
-            ("updated", "updatedAt"),
-        ],
-        hide=("primaryLocation",),
-    ),
-    "get_job": RecordFormat(
-        "title",
-        [
-            ("status", "status"),
-            ("employment", "employmentType"),
-            ("confidential", "confidential"),
-            ("location", _job_location),
-            ("location_id", "locationId"),
-            ("location_details", _location_details),
-            ("department_id", "departmentId"),
-            ("interview_plan_id", "defaultInterviewPlanId"),
-            ("requisition", "customRequisitionId"),
-            ("hiring_team", _hiring_team),
-            ("custom_fields", _custom_fields),
-            ("job_posting_ids", "jobPostingIds"),
-            ("opened", "openedAt"),
-            ("closed", "closedAt"),
-            ("created", "createdAt"),
-            ("updated", "updatedAt"),
-        ],
-    ),
-    "get_application": RecordFormat(
-        "candidate.name",
-        [
-            ("candidate_id", "candidate.id"),
-            ("email", "candidate.primaryEmailAddress.value"),
-            ("phone", "candidate.primaryPhoneNumber.value"),
-            ("job", "job.title"),
-            ("job_id", "job.id"),
-            ("stage", "currentInterviewStage.title"),
-            ("stage_id", "currentInterviewStage.id"),
-            ("status", "status"),
-            ("archive_reason", "archiveReason.text"),
-            ("archived_at", "archivedAt"),
-            ("source", "source.title"),
-            ("credited_to", "creditedToUser.email"),
-            ("hiring_team", _hiring_team),
-            ("custom_fields", _custom_fields),
-            ("created", "createdAt"),
-            ("updated", "updatedAt"),
-        ],
-        hide=("submitterClientIp", "submitterUserAgent"),
-    ),
-    "get_project": RecordFormat(
-        "title",
-        [
-            ("description", _project_description),
-            ("archived", "isArchived"),
-            ("confidential", "confidential"),
-            ("author_id", "authorId"),
-            ("custom_fields", _custom_field_entries),
-            ("created", "createdAt"),
-        ],
-        hide=("descriptionHtml", "description"),
-    ),
-    "get_custom_field": RecordFormat(
-        "title",
-        [
-            ("type", "fieldType"),
-            ("object", "objectType"),
-            ("private", "isPrivate"),
-            ("archived", "isArchived"),
-            ("values", _selectable_values, 64 * 1024),
-        ],
-    ),
-    "get_interview_stage": RecordFormat(
-        "title",
-        [
-            ("type", "type"),
-            ("order", "orderInInterviewPlan"),
-            ("plan_id", "interviewPlanId"),
-            ("group_id", "interviewStageGroupId"),
-        ],
-    ),
-    "get_interview": RecordFormat(
-        "title",
-        [
-            ("debrief", "isDebrief"),
-            ("job_id", "jobId"),
-            ("archived", "isArchived"),
-            ("feedback_form_id", "feedbackFormDefinitionId"),
-            ("instructions", "instructionsPlain"),
-        ],
-    ),
+_COMPUTED = {
+    "linkedin": _linkedin,
+    "social_links": _social_links,
+    "tag_titles": _tag_titles,
+    "emails": _emails,
+    "phones": _phones,
+    "customFields": _custom_field_lines("customFields"),
+    "customFieldEntries": _custom_field_lines("customFieldEntries"),
+    "selectable_values": _selectable_values,
+    "candidate_location": _candidate_location,
+    "project_description": _project_description,
+    "hiring_team": _hiring_team,
+    "job_location": _job_location,
+    "event_count": _event_count,
+    "interviewer_count": _interviewer_count,
 }
 
 
-def _render(tool_name: str, payload: Any) -> str:
-    """Render an Ashby response for LLM consumption (markdown or JSON)."""
-    if output_format() == "json":
-        return format_json(payload)
-    if fmt := _LIST_FORMATS.get(tool_name):
-        title, columns = fmt
-        return format_list(payload, title, columns)
-    if fmt := _RECORD_FORMATS.get(tool_name):
-        # Ashby wraps single-object responses as {success, results: {...}}.
-        # Unwrap so the configured accessors see the record directly.
-        record = (
-            payload.get("results")
-            if isinstance(payload, dict) and isinstance(payload.get("results"), dict)
-            else payload
-        )
-        return format_record(record, fmt.title, fmt.fields, hide=fmt.hide)
+def _columns(fields: dict) -> list[Column]:
+    """Bind catalog paths and named accessors without evaluating Python from YAML."""
+    columns = []
+    for label, field in fields.items():
+        if isinstance(field, str):
+            columns.append((label, field))
+        else:
+            accessor = _COMPUTED[field["compute"]] if "compute" in field else field["path"]
+            columns.append(
+                (label, accessor, field["width"]) if "width" in field else (label, accessor)
+            )
+    return columns
+
+
+_LIST_FORMATS = {}
+_RECORD_FORMATS = {}
+for name, spec in DEFINITIONS.items():
+    if "fields" not in spec:
+        continue
+    fields = _columns(spec["fields"])
+    if "record" in spec:
+        _RECORD_FORMATS[name] = RecordFormat(spec["record"], fields, spec.get("hide", ()))
+    else:
+        _LIST_FORMATS[name] = (spec.get("table", ROUTES[name].label), fields)
+
+
+def _render(name: str, payload: dict) -> str:
+    if table := _LIST_FORMATS.get(name):
+        return format_list(payload, *table)
+    if record := _RECORD_FORMATS.get(name):
+        return format_record(payload["results"], record.title, record.fields, hide=record.hide)
     return format_json(payload)
 
 
 MAX_OUTPUT_BYTES = 64 * 1024
 _LIST_ALL_MAX_PAGES = 50
-_LIST_ALL_PAGE_SIZE = 100
 
 
-def _render_result(name: str, prefix: str, payload: dict) -> str:
+def _render_result(name: str, payload: dict) -> str:
     """Put continuation and warning metadata before the potentially long body."""
     if output_format() == "json":
         return format_json(
@@ -592,35 +207,23 @@ def _render_result(name: str, prefix: str, payload: dict) -> str:
         notices.append("Contact status unverified. Use get_outreach_context before drafting.")
     if name == "get_application" and payload["results"].get("applicationHistory"):
         notices.append("History preview only. Use list_application_history for complete stages.")
-    if (
-        name == "list_all_candidates"
-        and "results" in payload
-        and payload.get("total")
-        and not payload["results"]
-    ):
+    if name == "list_all_candidates" and payload.get("total") and not payload["results"]:
         notices.append("Count only. Rows omitted.")
-    return "\n".join([*notices, f"{prefix}: {_render(name, payload)}"])
+    return "\n".join([*notices, f"{ROUTES[name].label}: {_render(name, payload)}"])
 
 
 async def _list_all_candidates(arguments: dict) -> dict:
     """Stop on whole page boundaries so a cursor never skips unseen rows."""
-    body = {k: v for k, v in arguments.items() if k != "countOnly"}
-    body["limit"] = _LIST_ALL_PAGE_SIZE
-    seen = set()
+    count_only = arguments.pop("countOnly", False)
+    response = {}
     rows = []
     total = 0
     warnings = False
-    response = {}
-    for _ in range(_LIST_ALL_MAX_PAGES):
-        current = await page("/candidate.list", body)
+    endpoint = ROUTES["list_all_candidates"].endpoint
+    async for current in pages(endpoint, arguments, _LIST_ALL_MAX_PAGES):
         warnings = warnings or bool(current.get("warnings"))
-        if current.get("moreDataAvailable"):
-            cursor = current["nextCursor"]
-            if cursor in seen:
-                raise ToolError("Repeated cursor. Results are incomplete.")
-            seen.add(cursor)
         count = total + len(current["results"])
-        combined = rows if arguments.get("countOnly") else rows + current["results"]
+        combined = rows if count_only else rows + current["results"]
         proposal = {
             "success": True,
             "total": count,
@@ -630,119 +233,69 @@ async def _list_all_candidates(arguments: dict) -> dict:
         if warnings:
             proposal["warnings"] = True
         if proposal["truncated"]:
-            proposal.update(moreDataAvailable=True, nextCursor=cursor)
+            proposal.update(moreDataAvailable=True, nextCursor=current["nextCursor"])
         elif current.get("syncToken"):
             proposal["syncToken"] = current["syncToken"]
         preview = visible("list_all_candidates", proposal)
-        if (
-            len(_render_result("list_all_candidates", "All candidates", preview).encode())
-            > MAX_OUTPUT_BYTES
-        ):
+        if len(_render_result("list_all_candidates", preview).encode()) > MAX_OUTPUT_BYTES:
             if not response:
                 raise ToolError("First page too large. Use list_candidates with a smaller limit.")
             return response
         response = proposal
         total, rows = count, combined
-        if not proposal["truncated"]:
-            break
-        body["cursor"] = cursor
     return response
-
-
-async def _list_jobs(arguments: dict) -> dict:
-    return await page("/job.list", {"status": ["Open"], **arguments})
-
-
-async def _list_custom_fields(arguments: dict) -> dict:
-    body = {k: v for k, v in arguments.items() if k != "objectType"}
-    response = await page("/customField.list", body)
-    if kind := arguments.get("objectType"):
-        response["results"] = [r for r in response["results"] if r.get("objectType") == kind]
-        response["filteredBy"] = {"objectType": kind}
-    return response
-
-
-async def _get_custom_field(arguments: dict) -> dict:
-    body = {"customFieldId": arguments["customFieldId"]}
-    response = check_result(
-        await ashby_client._make_request("/customField.info", body, read_only=True), listing=False
-    )
-    record = response["results"]
-    options = record.get("selectableValues") or []
-    if options:
-        start = int(arguments.get("optionOffset", 0))
-        end = min(start + 10, len(options))
-        record["selectableValues"] = options[start:end]
-        if end < len(options):
-            response["nextOptionOffset"] = end
-    return response
-
-
-async def _list_sources(arguments: dict) -> dict:
-    return await page("/source.list", {"includeArchived": arguments.get("includeArchived", False)})
-
-
-async def _roles(arguments: dict) -> dict:
-    return await page("/hiringTeamRole.list", {"namesOnly": False})
 
 
 _SPECIAL = {
-    "list_jobs": _list_jobs,
-    "get_custom_field": _get_custom_field,
-    "list_custom_fields": _list_custom_fields,
     "list_all_candidates": _list_all_candidates,
-    "list_sources": _list_sources,
-    "list_hiring_team_roles": _roles,
     "get_outreach_context": outreach,
     "get_job_funnel": funnel,
 }
-_UPLOADS = {
-    "upload_candidate_resume": ("/candidate.uploadResume", "resume"),
-    "upload_candidate_file": ("/candidate.uploadFile", "file"),
+_DEFAULTS = {
+    "list_jobs": {"status": ["Open"]},
+    "list_sources": {"includeArchived": False},
+    "list_hiring_team_roles": {"namesOnly": False},
+}
+_LOCAL_FIELDS = {
+    "list_custom_fields": "objectType",
+    "get_custom_field": "optionOffset",
+    "list_application_feedback": "fields",
 }
 
 
-async def _execute(name: str, arguments: dict) -> tuple[str, dict]:
-    if name in READ_ONLY_TOOLS and (handler := _SPECIAL.get(name)):
-        prefix = {
-            "list_all_candidates": "All candidates",
-            "list_custom_fields": "Custom fields",
-            "list_jobs": "Job list",
-            "list_sources": "Sources",
-            "get_custom_field": "Custom field",
-        }.get(name, name.replace("_", " ").capitalize())
-        return prefix, await handler(arguments)
+async def _execute(name: str, arguments: dict) -> dict:
+    route = ROUTES[name]
+    read_only = name in READ_ONLY_TOOLS
+    if read_only and (handler := _SPECIAL.get(name)):
+        return await handler(arguments)
     data = None
-    if name in LOCAL_FILE_TOOLS:
+    if route.upload:
         try:
             data = await asyncio.to_thread(policy.read_upload, arguments["file_path"])
         except (ValueError, OSError):
             raise ToolError(
                 "Invalid staged file. Check ASHBY_UPLOAD_DIR and the 10 MiB limit."
             ) from None
-    read_only = name in READ_ONLY_TOOLS
     if not read_only:
         key = approvals.fingerprint(policy.actor().name, name, arguments, data)
         if not await asyncio.to_thread(approvals.consume, key):
             raise ToolError("Independent operator approval required for these exact arguments.")
     if data is not None:
-        endpoint, field = _UPLOADS[name]
         filename = os.path.basename(arguments["file_path"])
         response = await ashby_client._make_multipart_request(
-            endpoint, {"candidateId": arguments["candidateId"]}, {field: (filename, data)}
+            route.endpoint,
+            {"candidateId": arguments["candidateId"]},
+            {route.upload: (filename, data)},
         )
-        return "Uploaded", check_result(response, listing=False)
-    endpoint, prefix = _SIMPLE[name]
-    if name == "list_application_feedback":
-        fields = arguments.pop(
-            "fields", ["id", "applicationId", "submittedAt", "interviewId", "submittedValues"]
-        )
-        result = await page(endpoint, arguments)
-        result["results"] = [
-            {field: row[field] for field in fields if field in row} for row in result["results"]
-        ]
-        return prefix, result
-    response = await ashby_client._make_request(endpoint, arguments, read_only=read_only)
+        return check_result(response, listing=False)
+
+    # Keep JSON writes identical to the approved snapshot.
+    body = arguments
+    if read_only:
+        body = {**_DEFAULTS.get(name, {}), **arguments}
+        if local := _LOCAL_FIELDS.get(name):
+            body.pop(local, None)
+    response = await ashby_client._make_request(route.endpoint, body, read_only=read_only)
     search = name.startswith("search_")
     listing = search or name.startswith("list_")
     # Search endpoints signal that the result cap was reached without offering a cursor.
@@ -751,7 +304,21 @@ async def _execute(name: str, arguments: dict) -> tuple[str, dict]:
     result = check_result(response, listing=listing, cursor=arguments.get("cursor"))
     if search and len(result["results"]) >= arguments.get("limit", 100):
         result["truncated"] = True
-    return prefix, result
+    rows = result["results"]
+    if name == "list_custom_fields" and (kind := arguments.get("objectType")):
+        result["results"] = [row for row in rows if row.get("objectType") == kind]
+        result["filteredBy"] = {"objectType": kind}
+    elif name == "get_custom_field" and (options := rows.get("selectableValues")):
+        start = int(arguments.get("optionOffset", 0))
+        rows["selectableValues"] = options[start : start + 10]
+        if start + 10 < len(options):
+            result["nextOptionOffset"] = start + 10
+    elif name == "list_application_feedback":
+        fields = arguments.get(
+            "fields", ["id", "applicationId", "submittedAt", "interviewId", "submittedValues"]
+        )
+        result["results"] = [{key: row[key] for key in fields if key in row} for row in rows]
+    return result
 
 
 async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
@@ -771,8 +338,8 @@ async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextConte
             raise ToolError(
                 f"Invalid arguments for {name}. Check required fields, types and bounds."
             ) from None
-        prefix, raw = await _execute(name, values)
-        text = _render_result(name, prefix, visible(name, raw))
+        raw = await _execute(name, values)
+        text = _render_result(name, visible(name, raw))
         if len(text.encode()) > MAX_OUTPUT_BYTES:
             if name in READ_ONLY_TOOLS:
                 raise ToolError(

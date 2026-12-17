@@ -16,6 +16,7 @@ dependencies = [
     "async-timeout>=4.0",
     "httpx>=0.27",
     "python-dotenv",
+    "pyyaml>=6.0",
     # Imported directly by transport.py for the HTTP/SSE transport. They also
     # arrive transitively through mcp, but a direct import deserves a direct
     # declaration so a future mcp release can't silently drop them.
@@ -49,7 +50,6 @@ dev = [
 ]
 evals = [
     "anthropic>=0.39",
-    "pyyaml>=6.0",
 ]
 
 [tool.pytest.ini_options]
@@ -66,8 +66,3 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
-
-[tool.ruff.lint.per-file-ignores]
-# Tool descriptions are prose the model reads. One string per tool is easier
-# to review and edit than the implicit concatenations wrapping would need.
-"src/ashby/tools.py" = ["E501"]

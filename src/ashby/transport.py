@@ -23,13 +23,7 @@ _DEV_VERSION = "0.0.0+dev"
 
 
 def server_version() -> str:
-    """The version advertised to MCP clients during `initialize`.
-
-    Read from the installed distribution's metadata so it tracks
-    `pyproject.toml` automatically. Falls back to a dev marker when the
-    package isn't installed (e.g. running straight from a checkout with
-    `src/` on PYTHONPATH).
-    """
+    """Advertise the installed distribution version or a source-checkout fallback."""
     try:
         return version(_DIST_NAME)
     except PackageNotFoundError:
@@ -54,18 +48,8 @@ async def run_stdio(server: Server) -> None:
         await server.run(read_stream, write_stream, _init_options(server))
 
 
-# ---------------------------------------------------------------------------
-# HTTP+SSE — auth
-# ---------------------------------------------------------------------------
-
-
 def is_loopback_host(host: str) -> bool:
-    """True only for binds that cannot be reached from another machine.
-
-    Anything that is not provably loopback (0.0.0.0, ::, a LAN address, a
-    hostname we can't resolve here) counts as public, so the caller fails
-    closed.
-    """
+    """Treat non-local names and wildcard addresses as public binds."""
     host = host.strip().strip("[]").lower()
     if host in _LOOPBACK_NAMES:
         return True
@@ -73,6 +57,10 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _valid_token(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[!-~]{32,}", value) is not None
 
 
 def _users(token: str | None) -> dict[str, policy.Actor]:
@@ -90,11 +78,7 @@ def _users(token: str | None) -> dict[str, policy.Actor]:
                 not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name)
                 or name in {"shared", "local"}
                 or role not in {"reporter", "recruiter", "admin"}
-                or not isinstance(secret, str)
-                or len(secret) < 32
-                or not secret.isascii()
-                or not secret.isprintable()
-                or " " in secret
+                or not _valid_token(secret)
                 or secret in credentials
             ):
                 raise ValueError
@@ -106,9 +90,7 @@ def _users(token: str | None) -> dict[str, policy.Actor]:
 
 def resolve_bearer_token(host: str) -> str | None:
     token = os.getenv("MCP_BEARER_TOKEN", "").strip() or None
-    if token and (
-        len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token
-    ):
+    if token and not _valid_token(token):
         raise SystemExit(
             "MCP_BEARER_TOKEN must be at least 32 printable ASCII characters without spaces"
         )
@@ -125,11 +107,6 @@ def bearer_authorized(authorization: str | None, expected_token: str) -> bool:
     if scheme.lower() != "bearer":
         return False
     return hmac.compare_digest(credential.strip().encode("utf-8"), expected_token.encode("utf-8"))
-
-
-# ---------------------------------------------------------------------------
-# HTTP+SSE — app
-# ---------------------------------------------------------------------------
 
 
 def build_http_app(server: Server, bearer_token: str | None):

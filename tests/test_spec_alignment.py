@@ -21,6 +21,7 @@ SPEC = json.loads((REPO_ROOT / "openapi.json").read_text())
 
 # Endpoints read by the formatted tools whose handler lives in _SPECIAL.
 SPECIAL_ENDPOINTS = {
+    "get_custom_field": "/customField.info",
     "list_jobs": "/job.list",
     "list_custom_fields": "/customField.list",
     "list_all_candidates": "/candidate.list",
@@ -142,3 +143,107 @@ def test_every_callable_accessor_declares_what_it_reads():
             f"{tool}:{c[0]}" for c in fmt.fields if callable(c[1]) and not accessor_paths(c[1])
         ]
     assert not undeclared, f"callable accessors without @reads: {undeclared}"
+
+
+# Request contracts are independently checked against the same upstream snapshot.
+# Conditional parameters handled by the server are intentionally absent upstream.
+LOCAL_FIELDS = {
+    "list_custom_fields": {"objectType"},
+    "get_custom_field": {"optionOffset"},
+    "list_all_candidates": {"countOnly"},
+    "list_application_feedback": {"fields"},
+}
+SPECIAL_ENDPOINTS.update({"list_hiring_team_roles": "/hiringTeamRole.list"})
+
+
+def _variants(node):
+    schema = _deref(node)
+    yield schema
+    for combinator in ("anyOf", "allOf", "oneOf"):
+        for child in schema.get(combinator, []):
+            yield from _variants(child)
+
+
+def _compare_request(client, upstream, path):
+    upstream = _deref(upstream)
+    options = list(_variants(upstream))
+    types = {node["type"] for node in options if isinstance(node.get("type"), str)}
+    scope = client.get("type")
+    if types and scope:
+        for kind in scope if isinstance(scope, list) else [scope]:
+            assert kind in types or (kind == "integer" and "number" in types), path
+    enums = {v for node in options for v in node.get("enum", [])}
+    if enums and "enum" in client:
+        assert set(client["enum"]) <= enums, path
+    for key in ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"):
+        if key in client:
+            bounds = [opt[key] for opt in options if key in opt]
+            for bound in bounds:
+                if key.startswith("min"):
+                    assert client[key] >= bound, path
+                else:
+                    assert client[key] <= bound, path
+    if "properties" in client:
+        assert client.get("additionalProperties") is False, path
+        props = _properties(upstream)
+        assert set(upstream.get("required", [])) <= set(client.get("required", [])), path
+        for field, child in client["properties"].items():
+            assert field in props, f"{path}.{field}"
+            _compare_request(child, props[field], f"{path}.{field}")
+    if "items" in client:
+        item = _items(upstream)
+        assert item is not None, path
+        _compare_request(client["items"], item, path + "[]")
+    for branch in client.get("oneOf", []):
+        _compare_request(branch, upstream, path)
+
+
+def _input_cases():
+    from copy import deepcopy
+
+    from ashby.handlers import _UPLOADS
+    from ashby.tools import _CATALOG
+
+    for tool in _CATALOG:
+        name = tool.name
+        schema = deepcopy(tool.inputSchema)
+        if name in {"get_job_funnel", "get_outreach_context"}:
+            # These compose existing reads and have dedicated wire tests.
+            continue
+        if name in _UPLOADS:
+            endpoint, part = _UPLOADS[name]
+            description = SPEC["paths"][endpoint]["post"]["description"]
+            assert "multipart/form-data" in description and f"`{part}`" in description
+            schema["properties"].pop("file_path")
+        else:
+            endpoint = _endpoint(name)
+        for field in LOCAL_FIELDS.get(name, set()):
+            schema["properties"].pop(field)
+        if name == "list_hiring_team_roles":
+            schema["properties"]["namesOnly"] = {"type": "boolean"}
+            schema["required"] = ["namesOnly"]
+        yield pytest.param(schema, endpoint, id=name)
+
+
+@pytest.mark.parametrize("schema,endpoint", list(_input_cases()))
+def test_advertised_request_matches_upstream(schema, endpoint):
+    operation = SPEC["paths"][endpoint]["post"]
+    assert not operation.get("deprecated")
+    assert not operation["description"].startswith("**Deprecated")
+    request = operation["requestBody"]["content"]["application/json"]["schema"]
+    _compare_request(schema, request, endpoint)
+
+
+def test_feedback_projection_only_offers_published_fields():
+    from ashby.tools import _CATALOG
+
+    feedback = next(t for t in _CATALOG if t.name == "list_application_feedback")
+    offered = feedback.inputSchema["properties"]["fields"]["items"]["enum"]
+    actual = _properties(_items(_results_schema(_endpoint(feedback.name))))
+    assert set(offered) <= set(actual)
+
+
+def test_ashby_version_matches_snapshot():
+    from ashby.client import API_VERSION
+
+    assert SPEC["info"]["version"] == API_VERSION

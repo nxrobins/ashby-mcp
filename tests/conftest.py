@@ -12,10 +12,13 @@ import os
 
 import pytest
 
-os.environ.setdefault("ASHBY_API_KEY", "test-key-not-real")
+# Preserve an exported key only for tests explicitly run with --live.
+_live_key = os.getenv("ASHBY_TEST_API_KEY", "").strip()
+os.environ["ASHBY_API_KEY"] = "test-key-not-real"
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 # Routing tests assert on structured JSON output. Formatter tests opt into
 # markdown mode via `monkeypatch.setenv("ASHBY_OUTPUT", "markdown")`.
-os.environ.setdefault("ASHBY_OUTPUT", "json")
+os.environ["ASHBY_OUTPUT"] = "json"
 
 from ashby.client import ashby_client as _module_client  # noqa: E402
 from ashby.handlers import ToolError, dispatch  # noqa: E402
@@ -29,45 +32,59 @@ _POLICY_ENV = (
     "ASHBY_UPLOAD_DIR",
     "MCP_BEARER_TOKEN",
     "MCP_ALLOW_INSECURE",
+    "MCP_USERS",
+    "MCP_ALLOWED_ORIGINS",
+    "MCP_ALLOWED_HOSTS",
+    "RENDER_EXTERNAL_HOSTNAME",
+    "ASHBY_APPROVAL_DB",
 )
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--live", action="store_true", help="Allow tests against Ashby with a dedicated test key"
+    )
+
+
 @pytest.fixture(autouse=True)
-def _default_policy(monkeypatch):
+async def _default_policy(monkeypatch, request):
+    if request.node.get_closest_marker("live"):
+        if (
+            not request.config.getoption("--live")
+            or not _live_key
+            or _live_key == "test-key-not-real"
+        ):
+            pytest.skip("requires --live and an exported ASHBY_TEST_API_KEY")
+        monkeypatch.setenv("ASHBY_API_KEY", _live_key)
+    _module_client.api_key = None
     for name in _POLICY_ENV:
         monkeypatch.delenv(name, raising=False)
+    try:
+        yield
+    finally:
+        await _module_client.aclose()
+        _module_client.api_key = None
 
 
 @pytest.fixture
 def call_tool():
-    """Async helper that invokes the tool dispatcher and returns the
-    parsed JSON body of its text response.
-
-    The dispatcher wraps every response as `[TextContent(text="<prefix>: <json>")]`
-    and raises `ToolError` — whose message is `"<prefix>: <detail>"` — on
-    failure. Either way we strip the prefix and return the decoded JSON so
-    tests can assert on shape; a detail that isn't JSON (HTTP errors,
-    unknown tools) comes back as the full error text. Tests about the
-    error/success distinction itself call `dispatch` directly under
-    `pytest.raises(ToolError)`.
-    """
+    """Parse JSON success envelopes and keep sanitized tool errors as text."""
 
     async def _call(name: str, arguments: dict | None = None) -> dict | str:
         try:
             result = await dispatch(name, arguments or {})
-        except ToolError as e:
-            text = str(e)
-        else:
-            assert len(result) == 1
-            text = result[0].text
-        _, _, body = text.partition(": ")
-        try:
-            return json.loads(body)
-        except json.JSONDecodeError:
-            # Error text that isn't a JSON envelope; surface it directly.
-            return text
+        except ToolError as exc:
+            return str(exc)
+        return json.loads(result[0].text)
 
     return _call
+
+
+@pytest.fixture
+def write_access(tmp_path, monkeypatch):
+    """Isolate routing tests from approval checks, tested separately with real receipts."""
+    monkeypatch.setenv("ASHBY_APPROVAL_DB", str(tmp_path / "approvals.sqlite"))
+    monkeypatch.setattr("ashby.approvals.consume", lambda key: True)
 
 
 @pytest.fixture

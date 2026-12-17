@@ -1,22 +1,9 @@
-"""Tests for error surfacing, logging, and connection-lifecycle behavior.
-
-These tests pin the debuggability contract we want from the server:
-- When Ashby returns an HTTP error, the response body should be surfaced
-  to the caller (not lost in a generic "400 Bad Request" string).
-- When a tool is invoked without a configured API key, the caller gets
-  a clean error message rather than a crash.
-- Successful calls are logged at INFO level so operators can see
-  activity; failures are logged at ERROR with enough context to debug.
-- At the MCP layer, a failure is a real error result (`isError: true`)
-  with the readable message as its content — not content that a client
-  or agent loop would take for a successful result.
-"""
+"""Error redaction, bounded read retries and MCP error semantics."""
 
 import logging
 from contextlib import asynccontextmanager
 
 import pytest
-from tenacity import wait_none
 
 BASE = "https://api.ashbyhq.com"
 
@@ -25,27 +12,13 @@ def _ok(httpx_mock, endpoint: str):
     httpx_mock.add_response(
         method="POST",
         url=f"{BASE}{endpoint}",
-        json={"success": True, "results": {}},
+        json={"success": True, "results": []},
     )
 
 
 @pytest.fixture
-def no_retry_backoff(ashby_client, monkeypatch):
-    """Zero out tenacity's exponential backoff for the duration of one test.
-
-    `_make_request` is wrapped by `@retry(wait=wait_exponential(...))`.
-    tenacity exposes that policy as `.retry` on the wrapped function and
-    copies it on every call, so swapping `wait` here takes effect on the
-    next request and monkeypatch restores the real backoff afterwards.
-    Without this, a test that exhausts all 4 attempts sleeps ~7 s of
-    real time (1 + 2 + 4 s) for no extra coverage.
-    """
-    monkeypatch.setattr(ashby_client._make_request.retry, "wait", wait_none())
-
-
-# ---------------------------------------------------------------------------
-# HTTP error body preservation
-# ---------------------------------------------------------------------------
+def no_retry_backoff(monkeypatch):
+    monkeypatch.setattr("ashby.client._delay", lambda header, attempt: 0)
 
 
 async def test_http_400_body_preserved(httpx_mock, call_tool):
@@ -57,7 +30,7 @@ async def test_http_400_body_preserved(httpx_mock, call_tool):
         status_code=400,
         json={"success": False, "errors": ["bad_input"], "errorInfo": {"reason": "name_too_short"}},
     )
-    result = await call_tool("search_candidates", {"name": ""})
+    result = await call_tool("search_candidates", {"name": "x"})
     # The caller sees a string (error path). The body's error detail must appear in it.
     assert isinstance(result, str), f"expected error string, got {type(result).__name__}"
     assert "bad_input" in result or "name_too_short" in result, (
@@ -67,7 +40,7 @@ async def test_http_400_body_preserved(httpx_mock, call_tool):
 
 async def test_http_500_body_preserved_after_retries(httpx_mock, call_tool, no_retry_backoff):
     """After retries are exhausted, a 5xx body should still be surfaced."""
-    # Tenacity retries up to 4 attempts total on 5xx.
+    # Transient read failures allow up to four attempts.
     for _ in range(4):
         httpx_mock.add_response(
             method="POST",
@@ -135,7 +108,7 @@ async def test_failure_is_logged_with_detail(httpx_mock, call_tool, caplog):
         json={"success": False, "errors": ["bad_input"]},
     )
     with caplog.at_level(logging.WARNING, logger="ashby"):
-        await call_tool("search_candidates", {"name": ""})
+        await call_tool("search_candidates", {"name": "x"})
     records = [r for r in caplog.records if r.name.startswith("ashby")]
     assert records, "expected at least one warning/error log for the 400 response"
     combined = " ".join(r.getMessage() for r in records)
@@ -144,10 +117,8 @@ async def test_failure_is_logged_with_detail(httpx_mock, call_tool, caplog):
     )
 
 
-async def test_long_error_bodies_are_truncated_in_logs(httpx_mock, call_tool, caplog):
-    """Ashby error envelopes echo the request back, so log lines are capped
-    rather than carrying whole candidate records into the log stream. The
-    caller still receives the complete body."""
+async def test_error_bodies_are_redacted(httpx_mock, call_tool, caplog):
+    """Check both logs and errors returned to the model."""
     echoed = {"success": False, "errors": ["bad_input"], "echo": "x" * 5000}
     httpx_mock.add_response(
         method="POST",
@@ -156,15 +127,15 @@ async def test_long_error_bodies_are_truncated_in_logs(httpx_mock, call_tool, ca
         json=echoed,
     )
     with caplog.at_level(logging.WARNING, logger="ashby"):
-        result = await call_tool("search_candidates", {"name": ""})
+        result = await call_tool("search_candidates", {"name": "x"})
     records = [r for r in caplog.records if r.name.startswith("ashby")]
     assert records
     for record in records:
         message = record.getMessage()
         assert len(message) < 1000, message[:120]
-        assert "truncated" in message
+        assert "xxx" not in message
     assert isinstance(result, str)
-    assert "x" * 5000 in result
+    assert "xxx" not in result
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +188,7 @@ async def test_mcp_http_4xx_is_error_result(httpx_mock):
     text = result.content[0].text
     # The message stays human-readable so the model can recover from it.
     assert "403" in text
-    assert "missing scope: candidates:read" in text
+    assert "forbidden" in text and "missing scope" not in text
 
 
 async def test_mcp_success_false_envelope_is_error_result(httpx_mock):
@@ -230,7 +201,7 @@ async def test_mcp_success_false_envelope_is_error_result(httpx_mock):
         json={"success": False, "errors": ["invalid_input"]},
     )
     async with _mcp_session() as client:
-        result = await client.call_tool("search_candidates", {"name": ""})
+        result = await client.call_tool("search_candidates", {"name": "x"})
     assert result.isError is True
     text = result.content[0].text
     assert text.startswith("Ashby returned an error")
@@ -243,4 +214,21 @@ async def test_mcp_success_is_not_error_result(httpx_mock):
     async with _mcp_session() as client:
         result = await client.call_tool("search_candidates", {"name": "Ada"})
     assert result.isError is False
-    assert result.content[0].text.startswith("Search results: ")
+    assert result.structuredContent == {"success": True, "results": []}
+
+
+async def test_version_and_request_diagnostics_are_sanitized(httpx_mock, call_tool, caplog):
+    headers = {
+        "Ashby-Version": "2026-01-01",
+        "Ashby-Version-Status": "deprecated",
+        "X-Request-Id": "01JSJ8FEK5ZN4XQBZP7DBKK7ZC",
+    }
+    for values in (headers, dict.fromkeys(headers, "private@example.org")):
+        httpx_mock.add_response(headers=values, json={"success": True, "results": []})
+        with caplog.at_level(logging.INFO, logger="ashby"):
+            await call_tool("list_jobs")
+    assert "private@example.org" not in caplog.text
+    assert "version=2026-01-01 version_status=deprecated" in caplog.text
+    assert "request_id=01JSJ8FEK5ZN4XQBZP7DBKK7ZC" in caplog.text
+    assert "version=unknown version_status=unknown" in caplog.text
+    assert all(req.headers["Ashby-Version"] == "2026-01-01" for req in httpx_mock.get_requests())

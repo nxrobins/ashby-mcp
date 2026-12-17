@@ -10,7 +10,7 @@ decorated with `@reads(...)` naming the paths they touch. Both kinds are
 checked against `openapi.json` by tests/test_spec_alignment.py, so a
 column can't quietly point at a field Ashby never returns.
 
-Set `ASHBY_OUTPUT=json` to opt back into raw JSON (useful for tests or
+Set `ASHBY_OUTPUT=json` to opt into policy-filtered JSON (useful for tests or
 programmatic consumers).
 """
 
@@ -53,7 +53,7 @@ def accessor_paths(accessor: Accessor) -> tuple[str, ...]:
 
 def output_format() -> str:
     """Current output mode — 'markdown' (default) or 'json'."""
-    return os.getenv("ASHBY_OUTPUT", "markdown").lower()
+    return os.getenv("ASHBY_OUTPUT", "markdown").strip().lower()
 
 
 def get_value(obj: Any, accessor: Accessor, default: Any = "—") -> Any:
@@ -151,28 +151,32 @@ def format_list(response: Any, title: str, columns: Sequence[Column]) -> str:
     count = str(total) if total is not None else str(len(results))
     if more:
         count += ", more available"
-    lines = [f"## {title} ({count})", "", table(results, columns)]
+    lines = [f"## {title} ({count})", ""]
 
     meta: list[str] = []
-    if cursor := response.get("nextCursor"):
+    cursor = response.get("nextCursor")
+    if cursor:
         meta.append(f"Next cursor: `{cursor}`")
     if sync := response.get("syncToken"):
         meta.append(f"Sync token: `{sync}`")
     if meta:
         lines += ["", " · ".join(meta)]
-    if response.get("truncated"):
+    if response.get("truncated") and not cursor:
+        lines.append("_Search capped. Narrow the filters or use a paginated list._")
+    elif response.get("truncated"):
         # Set by auto-paginating tools that hit their page cap before the
         # data ran out — make the incompleteness impossible to miss.
         lines += [
             "",
-            f"_Truncated at {len(results)} results — more exist. "
+            f"_Truncated at {count.split(',')[0]} results — more exist. "
             "Continue from the cursor above with a paginated list call._",
         ]
+    lines.extend(["", table(results, columns)])
     return "\n".join(lines)
 
 
-def _record_cell(v: Any) -> str:
-    return _cell(v, max_len=RECORD_FIELD_CHARS, max_list_items=RECORD_LIST_ITEMS)
+def _record_cell(v: Any, width: int = RECORD_FIELD_CHARS) -> str:
+    return _cell(v, max_len=width, max_list_items=RECORD_LIST_ITEMS)
 
 
 def format_record(
@@ -197,7 +201,7 @@ def format_record(
         return json.dumps(record, indent=2)
     title = get_value(record, title_accessor, default=str(record.get("id", "Record")))
     rid = record.get("id", "")
-    heading = f"## {title}"
+    heading = f"## {_record_cell(title)}"
     if rid and str(rid) != str(title):
         heading += f" (`{rid}`)"
     lines = [heading, ""]
@@ -205,8 +209,9 @@ def format_record(
     for path in accessor_paths(title_accessor):
         consumed.add(path.split(".")[0])
     for column in fields:
-        label, acc, _ = _column(column)
-        lines.append(f"- **{label}**: {_record_cell(get_value(record, acc))}")
+        label, acc = column[:2]
+        width = column[2] if len(column) > 2 else RECORD_FIELD_CHARS
+        lines.append(f"- **{label}**: {_record_cell(get_value(record, acc), width)}")
         for path in accessor_paths(acc):
             consumed.add(path.split(".")[0])
     for key in sorted(k for k in record if k not in consumed):

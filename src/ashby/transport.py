@@ -2,8 +2,10 @@
 
 import hmac
 import ipaddress
+import json
 import logging
 import os
+import re
 from importlib.metadata import PackageNotFoundError, version
 
 import mcp.server.stdio
@@ -38,6 +40,7 @@ def _init_options(server: Server) -> InitializationOptions:
     return InitializationOptions(
         server_name="ashby-mcp",
         server_version=server_version(),
+        instructions=server.instructions,
         capabilities=server.get_capabilities(
             notification_options=NotificationOptions(),
             experimental_capabilities={},
@@ -72,29 +75,46 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-def resolve_bearer_token(host: str) -> str | None:
-    """Return the bearer token the HTTP transport must enforce.
-
-    Fails closed: with no token configured the server only starts on a
-    loopback bind, or when MCP_ALLOW_INSECURE=1 says the operator really
-    wants an open server (local testing). Either way it then runs open and
-    returns None. Any other bind without a token raises SystemExit with a
-    clear message, so a deploy that forgot MCP_BEARER_TOKEN never comes up
-    on the public internet with a live Ashby key.
-
-    An empty or whitespace-only MCP_BEARER_TOKEN counts as unset.
-    """
-    token = (os.getenv("MCP_BEARER_TOKEN") or "").strip()
+def _users(token: str | None) -> dict[str, policy.Actor]:
+    credentials = {}
     if token:
+        credentials[token] = policy.Actor("shared", "reporter")
+    try:
+        users = json.loads(os.environ.get("MCP_USERS", "{}"))
+        if not isinstance(users, dict):
+            raise ValueError
+        for name, settings in users.items():
+            role = settings["role"]
+            secret = settings["token"]
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name)
+                or name in {"shared", "local"}
+                or role not in {"reporter", "recruiter", "admin"}
+                or not isinstance(secret, str)
+                or len(secret) < 32
+                or not secret.isascii()
+                or not secret.isprintable()
+                or " " in secret
+                or secret in credentials
+            ):
+                raise ValueError
+            credentials[secret] = policy.Actor(name, role)
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit("Invalid MCP_USERS configuration") from None
+    return credentials
+
+
+def resolve_bearer_token(host: str) -> str | None:
+    token = os.getenv("MCP_BEARER_TOKEN", "").strip() or None
+    if token and (
+        len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token
+    ):
+        raise SystemExit(
+            "MCP_BEARER_TOKEN must be at least 32 printable ASCII characters without spaces"
+        )
+    if _users(token) or (is_loopback_host(host) and policy.env_flag("MCP_ALLOW_INSECURE")):
         return token
-    if is_loopback_host(host) or policy.env_flag("MCP_ALLOW_INSECURE"):
-        return None
-    raise SystemExit(
-        f"ashby-mcp: refusing to start the HTTP transport on {host!r} without MCP_BEARER_TOKEN. "
-        "Set MCP_BEARER_TOKEN to a long random secret (e.g. `openssl rand -hex 24`), "
-        "bind to 127.0.0.1 instead, or set MCP_ALLOW_INSECURE=1 to run without auth "
-        "for local testing."
-    )
+    raise SystemExit("Set MCP_BEARER_TOKEN or MCP_USERS. Only loopback tests may opt out.")
 
 
 def bearer_authorized(authorization: str | None, expected_token: str) -> bool:
@@ -113,60 +133,82 @@ def bearer_authorized(authorization: str | None, expected_token: str) -> bool:
 
 
 def build_http_app(server: Server, bearer_token: str | None):
-    """Build the Starlette app for the HTTP+SSE transport.
-
-    `bearer_token` is the secret every `/sse` and `/messages/` request must
-    present; `None` means open mode, which only resolve_bearer_token() is
-    allowed to decide. `/healthz` is always unauthenticated and reports
-    whether auth is on. Split out of run_http() so tests can drive the app
-    with starlette's TestClient without binding a port.
-    """
+    """Bind SSE sessions to credential identities. Shared credentials are reporting-only."""
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+    from mcp.server.auth.provider import AccessToken
     from mcp.server.sse import SseServerTransport
+    from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
     from starlette.datastructures import Headers
     from starlette.requests import Request
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Mount, Route
 
-    sse = SseServerTransport("/messages/")
-    auth_required = bearer_token is not None
+    users = _users(bearer_token)
+    hosts = ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "[::1]", "[::1]:*"]
+    extra = os.getenv("MCP_ALLOWED_HOSTS", "").split(",") + [
+        os.getenv("RENDER_EXTERNAL_HOSTNAME", "")
+    ]
+    hosts.extend(h.strip() for h in extra if h.strip())
+    origins = [o.strip() for o in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
+    sse = SseServerTransport("/messages/", security_settings=security)
 
-    def _authorized(authorization: str | None) -> bool:
-        if not auth_required:
-            return True
-        return bearer_authorized(authorization, bearer_token)
+    def authenticate(scope) -> policy.Actor | None:
+        header = Headers(scope=scope).get("authorization")
+        actor = None if users else policy.Actor("shared", "reporter")
+        for token, identity in users.items():
+            if bearer_authorized(header, token):
+                actor = identity
+        if actor:
+            # SDK compares this principal on the SSE and POST requests. Keep bearer
+            # material out of the session and its diagnostic representation.
+            scope["user"] = AuthenticatedUser(
+                AccessToken(token="", client_id=actor.name, scopes=[])
+            )
+        return actor
 
     def _unauthorized() -> Response:
         return JSONResponse(
-            {"error": "unauthorized"},
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
+            {"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
         )
 
     async def handle_sse(request: Request) -> Response:
-        if not _authorized(request.headers.get("authorization")):
+        actor = authenticate(request.scope)
+        if actor is None:
             return _unauthorized()
-        # connect_sse owns the response lifecycle.
-        async with sse.connect_sse(request.scope, request.receive, request._send) as (
-            read_stream,
-            write_stream,
-        ):
-            await server.run(read_stream, write_stream, _init_options(server))
+        context = policy.session_actor.set(actor)
+        try:
+            # Validate before streaming so invalid hosts/origins get ordinary HTTP errors.
+            from mcp.server.transport_security import TransportSecurityMiddleware
+
+            if error := await TransportSecurityMiddleware(security).validate_request(
+                request, is_post=False
+            ):
+                return error
+            async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
+                await server.run(*streams, _init_options(server))
+        finally:
+            policy.session_actor.reset(context)
         return Response()
 
     async def handle_messages(scope, receive, send) -> None:
-        # Mount hands us raw ASGI rather than a Request.
-        if not _authorized(Headers(scope=scope).get("authorization")):
+        if authenticate(scope) is None:
             await _unauthorized()(scope, receive, send)
             return
         await sse.handle_post_message(scope, receive, send)
 
     async def healthz(_request: Request) -> Response:
-        return JSONResponse({"ok": True, "auth_required": auth_required})
+        return JSONResponse({"ok": True, "auth_required": bool(users)})
+
+    async def readyz(_request: Request) -> Response:
+        ready = bool(os.getenv("ASHBY_API_KEY", "").strip())
+        return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
 
     return Starlette(
         routes=[
             Route("/healthz", endpoint=healthz),
+            Route("/readyz", endpoint=readyz),
             Route("/sse", endpoint=handle_sse),
             Mount("/messages/", app=handle_messages),
         ]
@@ -174,31 +216,19 @@ def build_http_app(server: Server, bearer_token: str | None):
 
 
 async def run_http(server: Server, host: str, port: int) -> None:
-    """Run the MCP server over HTTP+SSE — for Claude Cowork and other
-    remote clients.
-
-    Auth: every request to `/sse` and `/messages/` must carry
-    `Authorization: Bearer <MCP_BEARER_TOKEN>`. Without a token the server
-    refuses to start unless bound to loopback or MCP_ALLOW_INSECURE=1 is
-    set (see resolve_bearer_token). Tool exposure over HTTP is further
-    restricted by policy.py (uploads off unless ASHBY_UPLOAD_DIR, writes
-    off under ASHBY_READ_ONLY).
-    """
     import uvicorn
 
-    bearer_token = resolve_bearer_token(host)
-    if bearer_token is None:
-        logger.warning(
-            "MCP_BEARER_TOKEN is not set — serving %s:%d WITHOUT authentication "
-            "(only acceptable for local testing)",
-            host,
-            port,
-        )
-    app = build_http_app(server, bearer_token)
-
-    # access_log=False: uvicorn's access lines would print every request
-    # target, and the MCP client's POSTs carry `?session_id=...`, which is
-    # enough to inject messages into a live session. Tool activity is
-    # still logged by the dispatcher.
-    config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False)
+    token = resolve_bearer_token(host)
+    if not os.getenv("ASHBY_API_KEY", "").strip():
+        raise SystemExit("ASHBY_API_KEY is required for HTTP")
+    if not _users(token):
+        logger.warning("Serving local HTTP without authentication")
+    config = uvicorn.Config(
+        build_http_app(server, token),
+        host=host,
+        port=port,
+        limit_concurrency=64,
+        log_level="info",
+        access_log=False,
+    )
     await uvicorn.Server(config).serve()

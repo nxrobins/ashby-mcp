@@ -102,7 +102,13 @@ INTERVIEW_STAGES = [
     {"id": "is_lead", "title": "Lead", "type": "PreInterviewScreen", "orderInInterviewPlan": 0},
     {"id": "is_screen", "title": "Recruiter Screen", "type": "Active", "orderInInterviewPlan": 1},
     {"id": "is_tech", "title": "Technical Screen", "type": "Active", "orderInInterviewPlan": 2},
-    {"id": "is_onsite", "title": "Onsite", "type": "Active", "orderInInterviewPlan": 3},
+    {
+        "id": "is_onsite",
+        "interviewStageGroupId": "group_onsite",
+        "title": "Onsite",
+        "type": "Active",
+        "orderInInterviewPlan": 3,
+    },
     {"id": "is_offer", "title": "Offer", "type": "Offer", "orderInInterviewPlan": 4},
     {"id": "is_hired", "title": "Hired", "type": "Hired", "orderInInterviewPlan": 5},
     {"id": "is_archived", "title": "Archived", "type": "Archived", "orderInInterviewPlan": 99},
@@ -221,7 +227,7 @@ def _cand(
 ) -> dict:
     """A Candidate in the shape /candidate.list and /candidate.info return.
 
-    LinkedIn lives in `socialLinks`, location in `primaryLocation`, tags
+    LinkedIn lives in `socialLinks`, location in `location`, tags
     are objects, and `applicationIds` is filled in once APPLICATIONS exist.
     """
     source = next(s for s in SOURCES if s["id"] == source_id)
@@ -230,6 +236,7 @@ def _cand(
     primary_phone = {"value": "+1-555-0100", "type": "Mobile", "isPrimary": True}
     return {
         "id": cid,
+        "doNotContact": cid == "c_sales_04",
         "name": name,
         "primaryEmailAddress": primary_email,
         "emailAddresses": [primary_email],
@@ -249,7 +256,7 @@ def _cand(
         "profileUrl": f"https://app.ashbyhq.com/candidates/{cid}",
         "source": {"id": source["id"], "title": source["title"], "isArchived": False},
         "timezone": "America/Los_Angeles",
-        "primaryLocation": {
+        "location": {
             "id": f"pl_{cid}",
             "locationSummary": location,
             "locationComponents": [
@@ -408,7 +415,7 @@ APPLICATIONS = [
         "Archived",
         "s_linkedin",
         390,
-        "ar_timing",
+        "ar_comp",
     ),
     _app(
         "a_02",
@@ -418,7 +425,7 @@ APPLICATIONS = [
         "Archived",
         "s_referral",
         370,
-        "ar_comp",
+        "ar_timing",
     ),
     _app(
         "a_03",
@@ -524,6 +531,7 @@ def _note(nid: str, note: str, days_ago: int, author_email: str) -> dict:
     first, last = _AUTHORS.get(author_email, ("Ashby", "User"))
     return {
         "id": nid,
+        "isPrivate": False,
         "content": note,
         "createdAt": _iso(days_ago),
         "author": {
@@ -620,4 +628,40 @@ def workspace() -> dict:
         "candidates": CANDIDATES,
         "applications": APPLICATIONS,
         "candidate_notes": CANDIDATE_NOTES,
+        "histories": HISTORIES,
     }
+
+
+# Stage histories are independent of an application's current (often archived) stage.
+def _history(app: dict) -> list[dict]:
+    path = {
+        "a_01": ["is_onsite", "is_offer"],
+        "a_02": ["is_onsite"],
+        "a_03": ["is_onsite", "is_offer"],
+        "a_04": ["is_onsite"],
+    }.get(app["id"], [])
+    stages = [*path, app["currentInterviewStage"]["id"]]
+    created = datetime.fromisoformat(app["createdAt"].replace("Z", "+00:00"))
+    archived = app.get("archivedAt")
+    times = [(created + timedelta(days=i * 5)).isoformat() for i in range(len(stages))]
+    if archived:
+        times[-1] = archived
+    labels = {stage["id"]: stage["title"] for stage in INTERVIEW_STAGES}
+    return [
+        {
+            "id": f"{app['id']}-{i}",
+            "stageNumber": i,
+            "stageId": stage,
+            "title": labels[stage],
+            "enteredStageAt": times[i],
+            "leftStageAt": times[i + 1] if i + 1 < len(times) else None,
+            "allowedActions": [],
+        }
+        for i, stage in enumerate(stages)
+    ]
+
+
+HISTORIES = {app["id"]: _history(app) for app in APPLICATIONS}
+CANDIDATE_NOTES["c_sales_01"].append(
+    {**_note("private", "INTERNAL-ONLY", 3, "hm@example.com"), "isPrivate": True}
+)

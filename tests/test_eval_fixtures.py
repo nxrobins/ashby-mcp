@@ -30,9 +30,15 @@ WS = _load_workspace()
 
 DATASETS = {
     "candidates": (WS.CANDIDATES, [*_CANDIDATE_COLS, *_RECORD_FORMATS["get_candidate"].fields]),
-    "jobs": (WS.JOBS, [*_JOB_COLS, *_RECORD_FORMATS["get_job"].fields]),
+    "jobs": (
+        [
+            {**j, "location": WS.LOCATIONS[j["locationId"]], "openings": [{"id": "opening"}]}
+            for j in WS.JOBS
+        ],
+        [*_JOB_COLS, *_RECORD_FORMATS["get_job"].fields],
+    ),
     "applications": (
-        WS.APPLICATIONS,
+        [{**a, "openings": [{"id": "opening"}]} for a in WS.APPLICATIONS],
         [*_LIST_FORMATS["list_applications"][1], *_RECORD_FORMATS["get_application"].fields],
     ),
     "notes": (

@@ -14,6 +14,8 @@ import pytest
 
 from ashby.handlers import ToolError, dispatch
 
+pytestmark = pytest.mark.usefixtures("write_access")
+
 BASE = "https://api.ashbyhq.com"
 
 
@@ -22,7 +24,11 @@ def _ok(httpx_mock, endpoint: str, body: dict | None = None, json_body: dict | N
     httpx_mock.add_response(
         method="POST",
         url=f"{BASE}{endpoint}",
-        json=json_body or {"success": True, "results": body or {}},
+        json=json_body
+        or {
+            "success": True,
+            "results": body or ([] if ".list" in endpoint or ".search" in endpoint else {}),
+        },
     )
 
 
@@ -68,7 +74,7 @@ async def test_get_candidate(httpx_mock, call_tool):
 
 async def test_update_candidate(httpx_mock, call_tool):
     _ok(httpx_mock, "/candidate.update")
-    args = {"candidateId": "cand-123", "email": "new@example.com"}
+    args = {"candidateId": "cand-123", "email": "new@example.com", "sendNotifications": False}
     await call_tool("update_candidate", args)
     assert _sent_body(httpx_mock) == args
 
@@ -93,8 +99,10 @@ async def test_add_candidate_to_project(httpx_mock, call_tool):
 
 async def test_create_candidate_note(httpx_mock, call_tool):
     _ok(httpx_mock, "/candidate.createNote")
-    await call_tool("create_candidate_note", {"candidateId": "c1", "note": "hello"})
-    assert _sent_body(httpx_mock) == {"candidateId": "c1", "note": "hello"}
+    await call_tool(
+        "create_candidate_note", {"candidateId": "c1", "note": "hello", "isPrivate": False}
+    )
+    assert _sent_body(httpx_mock) == {"candidateId": "c1", "note": "hello", "isPrivate": False}
 
 
 async def test_list_candidate_notes(httpx_mock, call_tool):
@@ -120,7 +128,8 @@ async def test_anonymize_candidate(httpx_mock, call_tool):
 # ---------------------------------------------------------------------------
 
 
-async def test_upload_candidate_resume(httpx_mock, call_tool, tmp_path):
+async def test_upload_candidate_resume(httpx_mock, call_tool, tmp_path, monkeypatch):
+    monkeypatch.setenv("ASHBY_UPLOAD_DIR", str(tmp_path))
     _ok(httpx_mock, "/candidate.uploadResume")
     f = tmp_path / "resume.pdf"
     f.write_bytes(b"%PDF-1.4 dummy")
@@ -135,7 +144,8 @@ async def test_upload_candidate_resume(httpx_mock, call_tool, tmp_path):
     assert req.headers["content-type"].startswith("multipart/form-data")
 
 
-async def test_upload_candidate_file(httpx_mock, call_tool, tmp_path):
+async def test_upload_candidate_file(httpx_mock, call_tool, tmp_path, monkeypatch):
+    monkeypatch.setenv("ASHBY_UPLOAD_DIR", str(tmp_path))
     _ok(httpx_mock, "/candidate.uploadFile")
     f = tmp_path / "doc.txt"
     f.write_bytes(b"hello")
@@ -319,18 +329,24 @@ async def test_get_application(httpx_mock, call_tool):
 
 async def test_update_application(httpx_mock, call_tool):
     _ok(httpx_mock, "/application.update")
-    await call_tool("update_application", {"applicationId": "a1", "sourceId": "s2"})
-    assert _sent_body(httpx_mock) == {"applicationId": "a1", "sourceId": "s2"}
+    await call_tool(
+        "update_application", {"applicationId": "a1", "sourceId": "s2", "sendNotifications": False}
+    )
+    assert _sent_body(httpx_mock) == {
+        "applicationId": "a1",
+        "sourceId": "s2",
+        "sendNotifications": False,
+    }
 
 
 async def test_change_application_stage(httpx_mock, call_tool):
-    _ok(httpx_mock, "/application.change_stage")
+    _ok(httpx_mock, "/application.changeStage")
     await call_tool("change_application_stage", {"applicationId": "a1", "interviewStageId": "st1"})
     assert _sent_body(httpx_mock) == {"applicationId": "a1", "interviewStageId": "st1"}
 
 
 async def test_change_application_source(httpx_mock, call_tool):
-    _ok(httpx_mock, "/application.change_source")
+    _ok(httpx_mock, "/application.changeSource")
     await call_tool("change_application_source", {"applicationId": "a1", "sourceId": "s1"})
     assert _sent_body(httpx_mock) == {"applicationId": "a1", "sourceId": "s1"}
 
@@ -343,6 +359,7 @@ async def test_transfer_application(httpx_mock, call_tool):
         "jobId": "j2",
         "interviewPlanId": "plan-2",
         "interviewStageId": "st-2",
+        "startAutomaticActivities": False,
     }
     await call_tool("transfer_application", args)
     assert _sent_body(httpx_mock) == args
@@ -450,8 +467,8 @@ async def test_get_interview_stage(httpx_mock, call_tool):
 
 async def test_list_interview_stage_groups(httpx_mock, call_tool):
     _ok(httpx_mock, "/interviewStageGroup.list")
-    await call_tool("list_interview_stage_groups", {"interviewPlanId": "plan-1"})
-    assert _sent_body(httpx_mock) == {"interviewPlanId": "plan-1"}
+    await call_tool("list_interview_stage_groups", {})
+    assert _sent_body(httpx_mock) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +623,7 @@ async def test_auth_uses_http_basic(httpx_mock, call_tool, ashby_client):
 async def test_error_response_surfaced_to_caller(httpx_mock):
     """Ashby reports validation/permission failures as HTTP 200 with
     `success: false`. That must surface as a tool *error* carrying the
-    envelope verbatim — never as content that looks like a result. This
+    sanitized diagnostic — never as content that looks like a result. This
     is JSON mode; markdown mode is covered in test_formatting.py."""
     httpx_mock.add_response(
         method="POST",
@@ -615,14 +632,14 @@ async def test_error_response_surfaced_to_caller(httpx_mock):
         status_code=200,
     )
     with pytest.raises(ToolError) as exc_info:
-        await dispatch("search_candidates", {"name": ""})
+        await dispatch("search_candidates", {"name": "x"})
     text = str(exc_info.value)
     assert text.startswith("Ashby returned an error for search_candidates: ")
-    assert json.loads(text.partition(": ")[2]) == {"success": False, "errors": ["invalid_input"]}
+    assert "invalid_input" in text
 
 
 async def test_unknown_tool_is_a_tool_error():
     """Unknown names fail as a ToolError (→ MCP `isError: true`) with a
     readable message — not a crash, and not a successful-looking string."""
-    with pytest.raises(ToolError, match="Unknown tool: definitely_not_a_tool"):
+    with pytest.raises(ToolError, match="Unknown tool"):
         await dispatch("definitely_not_a_tool", {})

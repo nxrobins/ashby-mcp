@@ -67,13 +67,21 @@ def test_irreversible_tools_are_flagged_destructive(name):
 
 
 # ---------------------------------------------------------------------------
-# Defaults — stdio, everything on
+# Defaults — stdio, writes disabled
 # ---------------------------------------------------------------------------
 
 
-def test_default_policy_exposes_everything():
-    assert {t.name for t in all_tools()} == ALL_TOOL_NAMES
-    assert all(tool_blocked_reason(name) is None for name in ALL_TOOL_NAMES)
+def test_default_policy_requires_approval_store():
+    assert {t.name for t in all_tools()} == READ_ONLY_TOOLS
+    assert all(tool_blocked_reason(name) for name in WRITE_TOOLS)
+
+
+@pytest.fixture
+def operator(monkeypatch, write_access):
+    monkeypatch.setenv("ASHBY_READ_ONLY", "0")
+    marker = policy.session_actor.set(policy.Actor("operator", "admin"))
+    yield
+    policy.session_actor.reset(marker)
 
 
 def test_unknown_tool_is_not_a_policy_matter():
@@ -91,7 +99,7 @@ def test_read_only_truthy_values(monkeypatch, value):
     assert policy.read_only_mode() is True
 
 
-@pytest.mark.parametrize("value", ["0", "false", "no", "off", ""])
+@pytest.mark.parametrize("value", ["0", "false", "no", "off"])
 def test_read_only_falsy_values(monkeypatch, value):
     monkeypatch.setenv("ASHBY_READ_ONLY", value)
     assert policy.read_only_mode() is False
@@ -139,7 +147,7 @@ async def test_read_only_mode_still_serves_reads(monkeypatch, httpx_mock, call_t
 # ---------------------------------------------------------------------------
 
 
-def test_http_transport_hides_upload_tools(monkeypatch):
+def test_http_transport_hides_upload_tools(monkeypatch, operator):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     exposed = {t.name for t in all_tools()}
     assert exposed == ALL_TOOL_NAMES - LOCAL_FILE_TOOLS
@@ -147,7 +155,7 @@ def test_http_transport_hides_upload_tools(monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(LOCAL_FILE_TOOLS))
 async def test_http_transport_rejects_uploads_before_touching_the_file(
-    monkeypatch, httpx_mock, call_tool, tmp_path, name
+    monkeypatch, httpx_mock, call_tool, tmp_path, name, operator
 ):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     secret = tmp_path / "environ"
@@ -158,13 +166,13 @@ async def test_http_transport_rejects_uploads_before_touching_the_file(
     assert httpx_mock.get_requests() == []
 
 
-def test_http_transport_with_upload_dir_exposes_upload_tools(monkeypatch, tmp_path):
+def test_http_transport_with_upload_dir_exposes_upload_tools(monkeypatch, tmp_path, operator):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     monkeypatch.setenv("ASHBY_UPLOAD_DIR", str(tmp_path))
     assert LOCAL_FILE_TOOLS <= {t.name for t in all_tools()}
 
 
-def test_read_only_wins_over_upload_dir(monkeypatch, tmp_path):
+def test_read_only_wins_over_upload_dir(monkeypatch, tmp_path, operator):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     monkeypatch.setenv("ASHBY_UPLOAD_DIR", str(tmp_path))
     monkeypatch.setenv("ASHBY_READ_ONLY", "1")
@@ -218,7 +226,9 @@ def test_resolve_upload_path_refuses_symlink_escape(upload_dir, tmp_path):
         policy.resolve_upload_path("link.txt")
 
 
-async def test_confined_upload_goes_through(upload_dir, monkeypatch, httpx_mock, call_tool):
+async def test_confined_upload_goes_through(
+    upload_dir, monkeypatch, httpx_mock, call_tool, operator
+):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     httpx_mock.add_response(
         method="POST", url=f"{BASE}/candidate.uploadResume", json={"success": True, "results": {}}
@@ -229,7 +239,9 @@ async def test_confined_upload_goes_through(upload_dir, monkeypatch, httpx_mock,
     assert b'filename="resume.pdf"' in req.content
 
 
-async def test_upload_dir_confines_stdio_too(upload_dir, tmp_path, httpx_mock, call_tool):
+async def test_upload_dir_confines_stdio_too(
+    upload_dir, tmp_path, httpx_mock, call_tool, write_access
+):
     result = await call_tool(
         "upload_candidate_file", {"candidateId": "c1", "file_path": str(tmp_path / "secret.txt")}
     )
@@ -238,7 +250,6 @@ async def test_upload_dir_confines_stdio_too(upload_dir, tmp_path, httpx_mock, c
     assert httpx_mock.get_requests() == []
 
 
-def test_stdio_without_upload_dir_is_unconfined(tmp_path):
-    """The user's own machine — the intended design for the stdio transport."""
-    anywhere = tmp_path / "anywhere.pdf"
-    assert policy.resolve_upload_path(str(anywhere)) == str(anywhere)
+def test_stdio_requires_upload_dir(tmp_path):
+    with pytest.raises(PermissionError):
+        policy.resolve_upload_path(str(tmp_path / "anywhere.pdf"))

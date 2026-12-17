@@ -22,18 +22,18 @@ from ashby.transport import (
     run_http,
 )
 
-TOKEN = "correct-horse-battery-staple"
+TOKEN = "correct-horse-battery-staple-for-tests"
 
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(build_http_app(Server("ashby-test"), TOKEN))
+    return TestClient(build_http_app(Server("ashby-test"), TOKEN), base_url="http://localhost")
 
 
 @pytest.fixture
 def open_client() -> TestClient:
     """Open mode — what resolve_bearer_token() hands out on a loopback bind."""
-    return TestClient(build_http_app(Server("ashby-test"), None))
+    return TestClient(build_http_app(Server("ashby-test"), None), base_url="http://localhost")
 
 
 @pytest.fixture
@@ -187,13 +187,16 @@ def test_blank_token_counts_as_unset(no_auth_env, monkeypatch, value):
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
-def test_no_token_on_loopback_runs_open(no_auth_env, host):
-    assert resolve_bearer_token(host) is None
+def test_loopback_also_requires_token(no_auth_env, host):
+    with pytest.raises(SystemExit):
+        resolve_bearer_token(host)
 
 
 def test_allow_insecure_is_the_only_escape_hatch(no_auth_env, monkeypatch):
     monkeypatch.setenv("MCP_ALLOW_INSECURE", "1")
-    assert resolve_bearer_token("0.0.0.0") is None
+    assert resolve_bearer_token("127.0.0.1") is None
+    with pytest.raises(SystemExit):
+        resolve_bearer_token("0.0.0.0")
     monkeypatch.setenv("MCP_ALLOW_INSECURE", "0")
     with pytest.raises(SystemExit):
         resolve_bearer_token("0.0.0.0")

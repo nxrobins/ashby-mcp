@@ -7,8 +7,6 @@ Two layers:
    with realistic Ashby response shapes.
 """
 
-import json
-
 import pytest
 
 from ashby.formatting import (
@@ -264,7 +262,7 @@ async def test_get_candidate_renders_record(httpx_mock, markdown_mode):
     assert '- **fileHandles**: {"id":"f1","name":"cv.pdf","handle":"h1"}' in text
 
 
-async def test_unformatted_tool_falls_back_to_json(httpx_mock, markdown_mode):
+async def test_unformatted_tool_falls_back_to_json(httpx_mock, markdown_mode, write_access):
     """Tools without a format config (e.g. create_candidate) return raw JSON."""
     httpx_mock.add_response(
         method="POST",
@@ -297,11 +295,11 @@ async def test_list_error_envelope_is_not_rendered_as_empty_table(httpx_mock, ma
     text = str(exc_info.value)
     assert text.startswith("Ashby returned an error for list_applications: ")
     assert "invalid_input" in text
-    assert "jobId must be a UUID" in text
+    assert "jobId must be a UUID" not in text
     assert "(no results)" not in text
     assert "## Applications" not in text
-    # The envelope is passed through verbatim, as JSON, despite markdown mode.
-    assert json.loads(text.partition(": ")[2]) == envelope
+    # Raw upstream text must not reach the caller.
+    assert "errorInfo" not in text
 
 
 async def test_record_error_envelope_is_not_rendered_as_blank_record(httpx_mock, markdown_mode):
@@ -318,10 +316,10 @@ async def test_record_error_envelope_is_not_rendered_as_blank_record(httpx_mock,
     text = str(exc_info.value)
     assert text.startswith("Ashby returned an error for get_candidate: ")
     assert "not_found" in text
-    assert "Candidate not found" in text
+    assert "Candidate not found" not in text
     assert "## Record" not in text
     assert "- **email**: —" not in text
-    assert json.loads(text.partition(": ")[2]) == envelope
+    assert "errorInfo" not in text
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +378,7 @@ async def test_candidate_notes_show_full_content_and_author(httpx_mock, markdown
                 {
                     "id": "n1",
                     "content": note,
+                    "isPrivate": False,
                     "createdAt": "2025-01-01T00:00:00Z",
                     "author": {
                         "id": "u1",
@@ -453,7 +452,9 @@ async def test_custom_fields_table_lists_selectable_values(httpx_mock, markdown_
         },
     )
     text = await _call_raw("list_custom_fields", {})
-    assert "| f1 | Level | ValueSelect | Candidate | Junior, Senior | no |" in text
+    assert (
+        "| f1 | Level | ValueSelect | Candidate | Junior = junior, Senior = senior | no |" in text
+    )
 
 
 async def test_record_view_keeps_expanded_objects_and_hides_noise(httpx_mock, markdown_mode):

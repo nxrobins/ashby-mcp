@@ -1,32 +1,17 @@
-"""Tool dispatcher — routes a tool name + arguments to the Ashby API.
+"""Route validated and authorized calls, then apply field policy and output limits."""
 
-Most tools are a straight POST of the caller's arguments to one Ashby
-endpoint, formatted as a text response with a short prefix. Those tools
-live in `_SIMPLE` below. Tools that mutate the payload, post-process the
-response, or call multiple endpoints (file uploads, auto-pagination,
-client-side filtering) have their own async function in `_SPECIAL`.
-
-Adding a vanilla tool is a one-line addition to `_SIMPLE`. Adding a
-quirky tool is a function in the Special Handlers section plus one
-entry in `_SPECIAL`.
-
-Failures — an unknown tool, an HTTP error, an Ashby `success: false`
-envelope, an unexpected exception — raise `ToolError` out of `dispatch`
-rather than coming back as ordinary text content. The class docstring
-explains why that is what makes them real MCP errors.
-"""
-
+import asyncio
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import mcp.types as types
 
-from . import policy
-from .client import ashby_client, truncate_for_log
+from . import approvals, policy
+from .client import AshbyAPIError, ashby_client, response_diagnostics
 from .formatting import (
     RECORD_FIELD_CHARS,
     Accessor,
@@ -37,50 +22,30 @@ from .formatting import (
     output_format,
     reads,
 )
-from .tools import tool_blocked_reason
+from .reporting import ToolError, check_result, funnel, outreach, page
+from .tools import (
+    ALL_TOOL_NAMES,
+    LOCAL_FILE_TOOLS,
+    READ_ONLY_TOOLS,
+    tool_blocked_reason,
+    validate_arguments,
+)
+from .visibility import visible
 
 logger = logging.getLogger("ashby.handlers")
 
 
 # ---------------------------------------------------------------------------
-# Errors
+# Tool routes
 # ---------------------------------------------------------------------------
 
-
-class ToolError(Exception):
-    """A tool invocation failed; `str(exc)` is the text the caller sees.
-
-    `dispatch` raises this for every failure instead of returning the
-    message as content. Propagating it out of the `@server.call_tool()`
-    handler is what makes the failure a real MCP error: every mcp 1.x
-    release turns an exception raised there into
-    `CallToolResult(isError=True, content=[TextContent(text=str(exc))])`,
-    so the human-readable message still reaches the model and it can
-    recover. (Returning a `CallToolResult` from the handler instead only
-    works on newer 1.x releases — mcp 1.1.2, the locked version, mangles
-    it into a pydantic validation error.)
-    """
-
-
-def _raise_if_ashby_error(tool_name: str, payload: Any) -> None:
-    """Surface Ashby's HTTP-200 error envelope verbatim, in any output mode.
-
-    Validation and permission failures come back as a 200 with
-    `{"success": false, "errors": [...], "errorInfo": {...}}`. Fed to the
-    markdown formatters, that renders as an empty table or a record of
-    `—` fields with the error text lost — so it is raised as an error
-    carrying the envelope as JSON (never a table) instead.
-    """
-    if isinstance(payload, dict) and payload.get("success") is False:
-        raise ToolError(f"Ashby returned an error for {tool_name}: {json.dumps(payload)}")
-
-
-# ---------------------------------------------------------------------------
-# Simple tools: tool_name → (endpoint, response_text_prefix)
-# The dispatcher POSTs `arguments` as-is and returns `"<prefix>: <json>"`.
-# ---------------------------------------------------------------------------
 
 _SIMPLE: dict[str, tuple[str, str]] = {
+    "list_application_history": ("/application.listHistory", "Stage history"),
+    "list_archive_reasons": ("/archiveReason.list", "Archive reasons"),
+    "list_locations": ("/location.list", "Locations"),
+    "list_departments": ("/department.list", "Departments"),
+    "list_users": ("/user.list", "Users"),
     # Candidates
     "create_candidate": ("/candidate.create", "Created candidate"),
     "search_candidates": ("/candidate.search", "Search results"),
@@ -99,7 +64,6 @@ _SIMPLE: dict[str, tuple[str, str]] = {
     "list_projects": ("/project.list", "Projects"),
     "search_projects": ("/project.search", "Project search results"),
     # Custom fields
-    "get_custom_field": ("/customField.info", "Custom field"),
     "create_custom_field": ("/customField.create", "Custom field created"),
     "set_custom_field_value": ("/customField.setValue", "Custom field value set"),
     # Jobs
@@ -113,8 +77,8 @@ _SIMPLE: dict[str, tuple[str, str]] = {
     "list_applications": ("/application.list", "Applications"),
     "get_application": ("/application.info", "Application"),
     "update_application": ("/application.update", "Application updated"),
-    "change_application_stage": ("/application.change_stage", "Stage changed"),
-    "change_application_source": ("/application.change_source", "Source changed"),
+    "change_application_stage": ("/application.changeStage", "Stage changed"),
+    "change_application_source": ("/application.changeSource", "Source changed"),
     "transfer_application": ("/application.transfer", "Application transferred"),
     "add_application_hiring_team_member": (
         "/application.addHiringTeamMember",
@@ -208,7 +172,25 @@ _custom_field_entries = _custom_field_lines("customFieldEntries")
 
 @reads("selectableValues")
 def _selectable_values(record: dict) -> list[str]:
-    return [v.get("label") or v.get("value") for v in record.get("selectableValues") or []]
+    return [
+        f"{v.get('label')} = {v.get('value')}" + (" [archived]" if v.get("isArchived") else "")
+        for v in record.get("selectableValues") or []
+    ]
+
+
+@reads("location.locationSummary")
+def _candidate_location(record: dict) -> str | None:
+    return (record.get("location") or record.get("primaryLocation") or {}).get("locationSummary")
+
+
+@reads("descriptionPlain")
+def _project_description(record: dict) -> str | None:
+    return record.get("descriptionPlain") or record.get("description")
+
+
+@reads("location")
+def _location_details(record: dict) -> dict | None:
+    return record.get("location")
 
 
 @reads("hiringTeam")
@@ -245,6 +227,7 @@ _CANDIDATE_COLS: Sequence[Column] = [
     ("email", "primaryEmailAddress.value"),
     ("source", "source.title"),
     ("created", "createdAt"),
+    ("doNotContact", "doNotContact"),
 ]
 
 _JOB_COLS: Sequence[Column] = [
@@ -255,6 +238,8 @@ _JOB_COLS: Sequence[Column] = [
     ("location", _job_location),
     ("department_id", "departmentId"),
     ("updated", "updatedAt"),
+    ("location_id", "locationId"),
+    ("openings", "openings", 320),
 ]
 
 # /job.search has no `expand`, so the location object never appears there.
@@ -276,6 +261,39 @@ _PROJECT_COLS: Sequence[Column] = [
 ]
 
 _LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
+    "list_application_history": (
+        "Stage history",
+        [
+            ("id", "id"),
+            ("stage_id", "stageId"),
+            ("stage", "title"),
+            ("entered", "enteredStageAt"),
+            ("left", "leftStageAt"),
+            ("order", "stageNumber"),
+        ],
+    ),
+    "list_archive_reasons": (
+        "Archive reasons",
+        [("id", "id"), ("reason", "text"), ("type", "reasonType"), ("archived", "isArchived")],
+    ),
+    "list_locations": (
+        "Locations",
+        [("id", "id"), ("name", "name"), ("remote", "isRemote"), ("archived", "isArchived")],
+    ),
+    "list_departments": (
+        "Departments",
+        [("id", "id"), ("team", "name"), ("archived", "isArchived")],
+    ),
+    "list_users": (
+        "Users",
+        [
+            ("id", "id"),
+            ("first", "firstName"),
+            ("last", "lastName"),
+            ("email", "email"),
+            ("enabled", "isEnabled"),
+        ],
+    ),
     "list_candidates": ("Candidates", _CANDIDATE_COLS),
     "list_all_candidates": ("All candidates", _CANDIDATE_COLS),
     "search_candidates": ("Candidate search results", _CANDIDATE_COLS),
@@ -296,6 +314,8 @@ _LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
             ("archive_reason", "archiveReason.text"),
             ("source", "source.title"),
             ("created", "createdAt"),
+            ("job_id", "job.id"),
+            ("openings", "openings", 320),
         ],
     ),
     "list_projects": ("Projects", _PROJECT_COLS),
@@ -354,6 +374,7 @@ _LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
             ("title", "title"),
             ("type", "type"),
             ("order", "orderInInterviewPlan"),
+            ("group_id", "interviewStageGroupId"),
         ],
     ),
     "list_interview_stage_groups": (
@@ -383,6 +404,7 @@ _LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
             ("start", "startTime"),
             ("end", "endTime"),
             ("interviewers", _interviewer_count),
+            ("interviewer_ids", "interviewerUserIds", 250),
             ("feedback_submitted", "hasSubmittedFeedback"),
             ("meeting", "meetingLink"),
         ],
@@ -394,6 +416,7 @@ _LIST_FORMATS: dict[str, tuple[str, Sequence[Column]]] = {
             ("created", "createdAt"),
             ("author", "author.email"),
             # The note text is the point of this tool — never cut it to a table cell.
+            ("private", "isPrivate"),
             ("note", "content", RECORD_FIELD_CHARS),
         ],
     ),
@@ -416,6 +439,7 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
         "name",
         [
             # Profile signals first so they're visible at a glance.
+            ("doNotContact", "doNotContact"),
             ("position", "position"),
             ("company", "company"),
             ("school", "school"),
@@ -428,7 +452,7 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
             ("emails", _emails),
             ("phone", "primaryPhoneNumber.value"),
             ("phones", _phones),
-            ("location", "primaryLocation.locationSummary"),
+            ("location", _candidate_location),
             ("timezone", "timezone"),
             ("source", "source.title"),
             ("credited_to", "creditedToUser.email"),
@@ -438,6 +462,7 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
             ("created", "createdAt"),
             ("updated", "updatedAt"),
         ],
+        hide=("primaryLocation",),
     ),
     "get_job": RecordFormat(
         "title",
@@ -446,6 +471,8 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
             ("employment", "employmentType"),
             ("confidential", "confidential"),
             ("location", _job_location),
+            ("location_id", "locationId"),
+            ("location_details", _location_details),
             ("department_id", "departmentId"),
             ("interview_plan_id", "defaultInterviewPlanId"),
             ("requisition", "customRequisitionId"),
@@ -483,13 +510,14 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
     "get_project": RecordFormat(
         "title",
         [
-            ("description", "description"),
+            ("description", _project_description),
             ("archived", "isArchived"),
             ("confidential", "confidential"),
             ("author_id", "authorId"),
             ("custom_fields", _custom_field_entries),
             ("created", "createdAt"),
         ],
+        hide=("descriptionHtml", "description"),
     ),
     "get_custom_field": RecordFormat(
         "title",
@@ -498,7 +526,7 @@ _RECORD_FORMATS: dict[str, RecordFormat] = {
             ("object", "objectType"),
             ("private", "isPrivate"),
             ("archived", "isArchived"),
-            ("values", _selectable_values),
+            ("values", _selectable_values, 64 * 1024),
         ],
     ),
     "get_interview_stage": RecordFormat(
@@ -542,154 +570,235 @@ def _render(tool_name: str, payload: Any) -> str:
     return format_json(payload)
 
 
-def _text(tool_name: str, prefix: str, payload: Any) -> list[types.TextContent]:
-    _raise_if_ashby_error(tool_name, payload)
-    return [types.TextContent(type="text", text=f"{prefix}: {_render(tool_name, payload)}")]
-
-
-# ---------------------------------------------------------------------------
-# Special handlers — tools that need custom payload/response logic.
-# ---------------------------------------------------------------------------
-
-
-async def _list_jobs(arguments: dict) -> list[types.TextContent]:
-    """Defaults status filter to Open when the caller omits it."""
-    payload = dict(arguments) if arguments else {}
-    payload.setdefault("status", ["Open"])
-    response = await ashby_client._make_request("/job.list", method="POST", data=payload)
-    return _text("list_jobs", "Job list", response)
-
-
-async def _list_custom_fields(arguments: dict) -> list[types.TextContent]:
-    """`objectType` is a client-side filter — strip it from the outbound
-    payload and apply it to the response."""
-    payload = {k: v for k, v in (arguments or {}).items() if k != "objectType"}
-    response = await ashby_client._make_request("/customField.list", method="POST", data=payload)
-    obj_type = (arguments or {}).get("objectType")
-    if obj_type and isinstance(response, dict) and isinstance(response.get("results"), list):
-        filtered = [f for f in response["results"] if f.get("objectType") == obj_type]
-        response = {**response, "results": filtered, "filteredBy": {"objectType": obj_type}}
-    return _text("list_custom_fields", "Custom fields", response)
-
-
-async def _upload_candidate_resume(arguments: dict) -> list[types.TextContent]:
-    # resolve_upload_path confines the path to ASHBY_UPLOAD_DIR (and refuses
-    # it outright over HTTP without one) — the model chooses `file_path`.
-    path = policy.resolve_upload_path(arguments["file_path"])
-    with open(path, "rb") as f:
-        response = await ashby_client._make_multipart_request(
-            "/candidate.uploadResume",
-            data={"candidateId": arguments["candidateId"]},
-            files={"resume": (os.path.basename(arguments["file_path"]), f)},
-        )
-    return _text("upload_candidate_resume", "Resume uploaded", response)
-
-
-async def _upload_candidate_file(arguments: dict) -> list[types.TextContent]:
-    path = policy.resolve_upload_path(arguments["file_path"])
-    with open(path, "rb") as f:
-        response = await ashby_client._make_multipart_request(
-            "/candidate.uploadFile",
-            data={"candidateId": arguments["candidateId"]},
-            files={"file": (os.path.basename(arguments["file_path"]), f)},
-        )
-    return _text("upload_candidate_file", "File uploaded", response)
-
-
-# Upper bound on pages fetched by one list_all_candidates call. At Ashby's
-# page size of 100 this is 5,000 candidates — enough for most workspaces
-# while keeping a single tool call bounded in time and response size.
+MAX_OUTPUT_BYTES = 64 * 1024
 _LIST_ALL_MAX_PAGES = 50
 _LIST_ALL_PAGE_SIZE = 100
 
 
-async def _list_all_candidates(arguments: dict) -> list[types.TextContent]:
-    """Auto-paginate /candidate.list until exhausted or the page cap is hit.
+def _render_result(name: str, prefix: str, payload: dict) -> str:
+    """Put continuation and warning metadata before the potentially long body."""
+    if output_format() == "json":
+        return format_json(
+            {k: v for k, v in payload.items() if k != "results"} | {"results": payload["results"]}
+        )
+    notices = []
+    if payload.get("warnings"):
+        notices.append("Warning: verify partial results in Ashby.")
+    if payload.get("withheldNotes"):
+        notices.append("Private or unclassified notes withheld.")
+    if "nextOptionOffset" in payload:
+        notices.append(f"More options: request optionOffset={payload['nextOptionOffset']}.")
+    if name in {"list_applications", "get_application"}:
+        notices.append("Contact status unverified. Use get_outreach_context before drafting.")
+    if name == "get_application" and payload["results"].get("applicationHistory"):
+        notices.append("History preview only. Use list_application_history for complete stages.")
+    if (
+        name == "list_all_candidates"
+        and "results" in payload
+        and payload.get("total")
+        and not payload["results"]
+    ):
+        notices.append("Count only. Rows omitted.")
+    return "\n".join([*notices, f"{prefix}: {_render(name, payload)}"])
 
-    When the cap stops the walk with data still remaining, the response is
-    marked `truncated: true` and carries `moreDataAvailable` / `nextCursor`
-    so the caller can continue with `list_candidates` from where this
-    stopped. A completed walk passes through Ashby's final `syncToken`.
-    """
-    all_results: list = []
-    payload: dict = {"limit": _LIST_ALL_PAGE_SIZE}
-    if arguments and "syncToken" in arguments:
-        payload["syncToken"] = arguments["syncToken"]
 
-    truncated = False
-    next_cursor = None
-    sync_token = None
+async def _list_all_candidates(arguments: dict) -> dict:
+    """Stop on whole page boundaries so a cursor never skips unseen rows."""
+    body = {k: v for k, v in arguments.items() if k != "countOnly"}
+    body["limit"] = _LIST_ALL_PAGE_SIZE
+    seen = set()
+    rows = []
+    total = 0
+    warnings = False
+    response = {}
     for _ in range(_LIST_ALL_MAX_PAGES):
-        page = await ashby_client._make_request("/candidate.list", method="POST", data=payload)
-        # An error page carries no `results`/`moreDataAvailable`, so without
-        # this it would read as an empty last page and end the loop with a
-        # silently truncated (or empty) list.
-        _raise_if_ashby_error("list_all_candidates", page)
-        all_results.extend(page.get("results", []))
-        sync_token = page.get("syncToken")
-        if not page.get("moreDataAvailable") or not page.get("nextCursor"):
+        current = await page("/candidate.list", body)
+        warnings = warnings or bool(current.get("warnings"))
+        if current.get("moreDataAvailable"):
+            cursor = current["nextCursor"]
+            if cursor in seen:
+                raise ToolError("Repeated cursor. Results are incomplete.")
+            seen.add(cursor)
+        count = total + len(current["results"])
+        combined = rows if arguments.get("countOnly") else rows + current["results"]
+        proposal = {
+            "success": True,
+            "total": count,
+            "results": combined,
+            "truncated": bool(current.get("moreDataAvailable")),
+        }
+        if warnings:
+            proposal["warnings"] = True
+        if proposal["truncated"]:
+            proposal.update(moreDataAvailable=True, nextCursor=cursor)
+        elif current.get("syncToken"):
+            proposal["syncToken"] = current["syncToken"]
+        preview = visible("list_all_candidates", proposal)
+        if (
+            len(_render_result("list_all_candidates", "All candidates", preview).encode())
+            > MAX_OUTPUT_BYTES
+        ):
+            if not response:
+                raise ToolError("First page too large. Use list_candidates with a smaller limit.")
+            return response
+        response = proposal
+        total, rows = count, combined
+        if not proposal["truncated"]:
             break
-        payload["cursor"] = page["nextCursor"]
-    else:
-        # Loop ran out of pages without hitting the end of the data.
-        truncated = True
-        next_cursor = payload.get("cursor")
-
-    response: dict = {"results": all_results, "total": len(all_results), "truncated": truncated}
-    if truncated:
-        response["moreDataAvailable"] = True
-        response["nextCursor"] = next_cursor
-    elif sync_token:
-        response["syncToken"] = sync_token
-    return _text("list_all_candidates", "All candidates", response)
+        body["cursor"] = cursor
+    return response
 
 
-async def _list_sources(arguments: dict) -> list[types.TextContent]:
-    payload = {"includeArchived": (arguments or {}).get("includeArchived", False)}
-    response = await ashby_client._make_request("/source.list", method="POST", data=payload)
-    return _text("list_sources", "Sources", response)
+async def _list_jobs(arguments: dict) -> dict:
+    return await page("/job.list", {"status": ["Open"], **arguments})
 
 
-_SPECIAL: dict[str, Callable[[dict], Awaitable[list[types.TextContent]]]] = {
+async def _list_custom_fields(arguments: dict) -> dict:
+    body = {k: v for k, v in arguments.items() if k != "objectType"}
+    response = await page("/customField.list", body)
+    if kind := arguments.get("objectType"):
+        response["results"] = [r for r in response["results"] if r.get("objectType") == kind]
+        response["filteredBy"] = {"objectType": kind}
+    return response
+
+
+async def _get_custom_field(arguments: dict) -> dict:
+    body = {"customFieldId": arguments["customFieldId"]}
+    response = check_result(
+        await ashby_client._make_request("/customField.info", body, read_only=True), listing=False
+    )
+    record = response["results"]
+    options = record.get("selectableValues") or []
+    if options:
+        start = int(arguments.get("optionOffset", 0))
+        end = min(start + 10, len(options))
+        record["selectableValues"] = options[start:end]
+        if end < len(options):
+            response["nextOptionOffset"] = end
+    return response
+
+
+async def _list_sources(arguments: dict) -> dict:
+    return await page("/source.list", {"includeArchived": arguments.get("includeArchived", False)})
+
+
+async def _roles(arguments: dict) -> dict:
+    return await page("/hiringTeamRole.list", {"namesOnly": False})
+
+
+_SPECIAL = {
     "list_jobs": _list_jobs,
+    "get_custom_field": _get_custom_field,
     "list_custom_fields": _list_custom_fields,
-    "upload_candidate_resume": _upload_candidate_resume,
-    "upload_candidate_file": _upload_candidate_file,
     "list_all_candidates": _list_all_candidates,
     "list_sources": _list_sources,
+    "list_hiring_team_roles": _roles,
+    "get_outreach_context": outreach,
+    "get_job_funnel": funnel,
+}
+_UPLOADS = {
+    "upload_candidate_resume": ("/candidate.uploadResume", "resume"),
+    "upload_candidate_file": ("/candidate.uploadFile", "file"),
 }
 
 
-# ---------------------------------------------------------------------------
-# Dispatcher
-# ---------------------------------------------------------------------------
+async def _execute(name: str, arguments: dict) -> tuple[str, dict]:
+    if name in READ_ONLY_TOOLS and (handler := _SPECIAL.get(name)):
+        prefix = {
+            "list_all_candidates": "All candidates",
+            "list_custom_fields": "Custom fields",
+            "list_jobs": "Job list",
+            "list_sources": "Sources",
+            "get_custom_field": "Custom field",
+        }.get(name, name.replace("_", " ").capitalize())
+        return prefix, await handler(arguments)
+    data = None
+    if name in LOCAL_FILE_TOOLS:
+        try:
+            data = await asyncio.to_thread(policy.read_upload, arguments["file_path"])
+        except (ValueError, OSError):
+            raise ToolError(
+                "Invalid staged file. Check ASHBY_UPLOAD_DIR and the 10 MiB limit."
+            ) from None
+    read_only = name in READ_ONLY_TOOLS
+    if not read_only:
+        key = approvals.fingerprint(policy.actor().name, name, arguments, data)
+        if not await asyncio.to_thread(approvals.consume, key):
+            raise ToolError("Independent operator approval required for these exact arguments.")
+    if data is not None:
+        endpoint, field = _UPLOADS[name]
+        filename = os.path.basename(arguments["file_path"])
+        response = await ashby_client._make_multipart_request(
+            endpoint, {"candidateId": arguments["candidateId"]}, {field: (filename, data)}
+        )
+        return "Uploaded", check_result(response, listing=False)
+    endpoint, prefix = _SIMPLE[name]
+    if name == "list_application_feedback":
+        fields = arguments.pop(
+            "fields", ["id", "applicationId", "submittedAt", "interviewId", "submittedValues"]
+        )
+        result = await page(endpoint, arguments)
+        result["results"] = [
+            {field: row[field] for field in fields if field in row} for row in result["results"]
+        ]
+        return prefix, result
+    response = await ashby_client._make_request(endpoint, arguments, read_only=read_only)
+    search = name.startswith("search_")
+    listing = search or name.startswith("list_")
+    # Search endpoints signal that the result cap was reached without offering a cursor.
+    if search and response.get("moreDataAvailable") is True and not response.get("nextCursor"):
+        response = {**response, "moreDataAvailable": False, "warnings": True, "truncated": True}
+    result = check_result(response, listing=listing, cursor=arguments.get("cursor"))
+    if search and len(result["results"]) >= arguments.get("limit", 100):
+        result["truncated"] = True
+    return prefix, result
 
 
 async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
-    """Route a tool invocation to its handler (table-lookup + fallback).
-
-    The policy check runs first so a tool hidden from tools/list (read-only
-    mode, uploads over HTTP) is also refused if a client calls it anyway.
-
-    Raises `ToolError` on any failure. Its message is the human-readable
-    explanation for the model; the exception type is how callers (the MCP
-    server, the eval runner, the tests) tell a failure from content.
-    """
-    logger.info("dispatch %s", name)
-    if reason := tool_blocked_reason(name):
-        logger.warning("tool %s rejected by policy: %s", name, reason)
-        raise ToolError(f"Error executing {name}: {reason}")
+    """The sole authorization and validation boundary, including direct calls."""
+    actor = policy.actor().name
+    if name not in ALL_TOOL_NAMES:
+        raise ToolError("Unknown tool")
+    token = response_diagnostics.set("")
     try:
-        if handler := _SPECIAL.get(name):
-            return await handler(arguments)
-        if route := _SIMPLE.get(name):
-            endpoint, prefix = route
-            response = await ashby_client._make_request(endpoint, method="POST", data=arguments)
-            return _text(name, prefix, response)
-        raise ValueError(f"Unknown tool: {name}")
-    except ToolError as e:
-        logger.warning("tool %s failed: %s", name, truncate_for_log(str(e)))
+        if reason := tool_blocked_reason(name):
+            raise ToolError(reason)
+        try:
+            # Validate the exact JSON snapshot used for approval and submission.
+            values = json.loads(json.dumps(arguments, allow_nan=False))
+            validate_arguments(name, values)
+        except (ValueError, TypeError, OverflowError):
+            raise ToolError(
+                f"Invalid arguments for {name}. Check required fields, types and bounds."
+            ) from None
+        prefix, raw = await _execute(name, values)
+        text = _render_result(name, prefix, visible(name, raw))
+        if len(text.encode()) > MAX_OUTPUT_BYTES:
+            if name in READ_ONLY_TOOLS:
+                raise ToolError(
+                    "Result too large. Narrow filters, lower limit or request fewer expansions."
+                )
+            text = format_json(
+                {"success": True, "truncated": True, "message": "Write succeeded. Verify in Ashby."}
+            )
+    except ToolError as exc:
+        logger.warning("actor=%s tool=%s rejected=%s", actor, name, exc)
         raise
-    except Exception as e:
-        logger.warning("tool %s failed: %s", name, truncate_for_log(str(e)))
-        raise ToolError(f"Error executing {name}: {e}") from e
+    except Exception as exc:
+        if isinstance(exc, AshbyAPIError):
+            detail = str(exc)
+        elif not ashby_client.api_key and not os.getenv("ASHBY_API_KEY", "").strip():
+            detail = "ASHBY_API_KEY is not configured"
+        else:
+            detail = "Request failed or timed out"
+        if name not in READ_ONLY_TOOLS:
+            detail += ". Verify the outcome in Ashby before retrying."
+        logger.warning(
+            "actor=%s tool=%s failure=%s %s", actor, name, detail, response_diagnostics.get()
+        )
+        raise ToolError(f"Ashby returned an error for {name}: {detail}") from None
+    else:
+        logger.info("actor=%s tool=%s outcome=success %s", actor, name, response_diagnostics.get())
+        return [types.TextContent(type="text", text=text)]
+    finally:
+        response_diagnostics.reset(token)

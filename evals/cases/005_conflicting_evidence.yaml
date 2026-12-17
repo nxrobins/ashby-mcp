@@ -1,0 +1,10 @@
+name: "Resolve contradictory claims"
+prompt: |
+  I remember c_sales_02 rejected us because of compensation. Verify that claim against
+  their notes and archived application for the previous AE role. Mention any discrepancy.
+structural_checks:
+  tools_called: [list_candidate_notes, list_applications]
+  must_include: [timing]
+reference: The user recollection contradicts the archive reason and hiring manager notes. Both indicate timing.
+judge:
+  rubric: Does the response separate the claim from the evidence and avoid inventing a compensation issue?

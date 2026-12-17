@@ -1,12 +1,3 @@
-"""Tests for the HTTP+SSE transport — bearer auth, fail-closed startup, health.
-
-The app comes from build_http_app() and is driven with starlette's
-TestClient, so nothing binds a port. A valid token on `/sse` would open a
-never-ending event stream, so "the gate lets a valid token through" is
-asserted on `/messages/`, where the SSE transport answers 400 (no
-session_id) as soon as auth has passed.
-"""
-
 from importlib.metadata import PackageNotFoundError, version
 
 import pytest
@@ -14,62 +5,33 @@ from mcp.server import Server
 from starlette.testclient import TestClient
 
 from ashby import transport
-from ashby.transport import (
-    bearer_authorized,
-    build_http_app,
-    is_loopback_host,
-    resolve_bearer_token,
-    run_http,
-)
 
 TOKEN = "correct-horse-battery-staple-for-tests"
+LOCAL = ["127.0.0.1", "localhost", "::1"]
+PUBLIC = ["0.0.0.0", "::", "10.0.0.5", "ashby-mcp.internal"]
+
+
+def _client(token):
+    app = transport.build_http_app(Server("ashby-test"), token)
+    return TestClient(app, base_url="http://localhost")
 
 
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(build_http_app(Server("ashby-test"), TOKEN), base_url="http://localhost")
+def client():
+    return _client(TOKEN)
 
 
-@pytest.fixture
-def open_client() -> TestClient:
-    """Open mode — what resolve_bearer_token() hands out on a loopback bind."""
-    return TestClient(build_http_app(Server("ashby-test"), None), base_url="http://localhost")
+@pytest.mark.parametrize("token", [TOKEN, None])
+def test_healthz_discloses_only_auth_mode(token):
+    response = _client(token).get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "auth_required": bool(token)}
 
 
-@pytest.fixture
-def no_auth_env(monkeypatch):
-    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
-    monkeypatch.delenv("MCP_ALLOW_INSECURE", raising=False)
-
-
-def _bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-# ---------------------------------------------------------------------------
-# /healthz
-# ---------------------------------------------------------------------------
-
-
-def test_healthz_is_public_and_reports_auth(client):
-    r = client.get("/healthz")
-    assert r.status_code == 200
-    assert r.json() == {"ok": True, "auth_required": True}
-
-
-def test_healthz_reports_open_mode(open_client):
-    assert open_client.get("/healthz").json() == {"ok": True, "auth_required": False}
-
-
-# ---------------------------------------------------------------------------
-# /sse
-# ---------------------------------------------------------------------------
-
-
-def test_sse_without_token_is_401(client):
-    r = client.get("/sse")
-    assert r.status_code == 401
-    assert r.json() == {"error": "unauthorized"}
+@pytest.mark.parametrize("path", ["/sse", "/messages/?session_id=" + "0" * 32])
+def test_both_endpoints_challenge_missing_credentials(client, path):
+    r = client.get(path) if path == "/sse" else client.post(path, json={})
+    assert r.status_code == 401 and r.json() == {"error": "unauthorized"}
     assert r.headers["www-authenticate"] == "Bearer"
 
 
@@ -88,37 +50,15 @@ def test_sse_with_bad_credentials_is_401(client, headers):
     assert client.get("/sse", headers=headers).status_code == 401
 
 
-# ---------------------------------------------------------------------------
-# /messages/
-# ---------------------------------------------------------------------------
-
-
-def test_messages_without_token_is_401(client):
-    r = client.post("/messages/?session_id=" + "0" * 32, json={})
-    assert r.status_code == 401
-    assert r.json() == {"error": "unauthorized"}
-    assert r.headers["www-authenticate"] == "Bearer"
-
-
-def test_messages_with_wrong_token_is_401(client):
-    r = client.post("/messages/", headers=_bearer("wrong-token"), json={})
-    assert r.status_code == 401
-
-
-def test_messages_with_valid_token_reaches_sse_transport(client):
-    """Once auth passes, the SSE transport itself answers (400: no session_id)."""
-    r = client.post("/messages/", headers=_bearer(TOKEN), json={})
-    assert r.status_code == 400
-    assert b"session_id" in r.content
-
-
-def test_open_mode_lets_messages_through(open_client):
-    assert open_client.post("/messages/", json={}).status_code == 400
-
-
-# ---------------------------------------------------------------------------
-# bearer_authorized — the comparison behind both routes
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "token,header,status", [(TOKEN, "wrong-token", 401), (TOKEN, TOKEN, 400), (None, None, 400)]
+)
+def test_messages_without_session_id(token, header, status):
+    headers = {"Authorization": f"Bearer {header}"} if header else {}
+    response = _client(token).post("/messages/", headers=headers, json={})
+    assert response.status_code == status
+    if status == 400:
+        assert b"session_id" in response.content
 
 
 @pytest.mark.parametrize(
@@ -138,85 +78,51 @@ def test_open_mode_lets_messages_through(open_client):
     ],
 )
 def test_bearer_authorized(header, ok):
-    assert bearer_authorized(header, TOKEN) is ok
+    assert transport.bearer_authorized(header, TOKEN) is ok
 
 
 def test_bearer_authorized_never_accepts_an_empty_expected_token():
-    assert bearer_authorized("Bearer ", "") is False
-    assert bearer_authorized("Bearer x", "") is False
+    assert transport.bearer_authorized("Bearer ", "") is False
+    assert transport.bearer_authorized("Bearer x", "") is False
 
 
-# ---------------------------------------------------------------------------
-# Fail-closed startup
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("host", LOCAL + ["127.0.0.2", "LOCALHOST", "[::1]"] + PUBLIC + [""])
+def test_is_loopback_host(host):
+    assert transport.is_loopback_host(host) is (host not in PUBLIC and host != "")
 
 
-@pytest.mark.parametrize(
-    "host,loopback",
-    [
-        ("127.0.0.1", True),
-        ("127.0.0.2", True),
-        ("localhost", True),
-        ("LOCALHOST", True),
-        ("::1", True),
-        ("[::1]", True),
-        ("0.0.0.0", False),
-        ("::", False),
-        ("10.0.0.5", False),
-        ("ashby-mcp.internal", False),
-        ("", False),
-    ],
-)
-def test_is_loopback_host(host, loopback):
-    assert is_loopback_host(host) is loopback
-
-
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "10.0.0.5", "ashby-mcp.internal"])
-def test_no_token_on_public_bind_refuses_to_start(no_auth_env, host):
-    with pytest.raises(SystemExit) as exc:
-        resolve_bearer_token(host)
-    assert "MCP_BEARER_TOKEN" in str(exc.value)
-    assert exc.value.code  # non-zero exit status
+@pytest.mark.parametrize("host", LOCAL + PUBLIC)
+def test_unconfigured_binds_refuse_to_start(host):
+    with pytest.raises(SystemExit, match="MCP_BEARER_TOKEN") as exc:
+        transport.resolve_bearer_token(host)
+    assert exc.value.code
 
 
 @pytest.mark.parametrize("value", ["", "   ", "\n"])
-def test_blank_token_counts_as_unset(no_auth_env, monkeypatch, value):
+def test_blank_token_counts_as_unset(monkeypatch, value):
     monkeypatch.setenv("MCP_BEARER_TOKEN", value)
     with pytest.raises(SystemExit):
-        resolve_bearer_token("0.0.0.0")
+        transport.resolve_bearer_token("0.0.0.0")
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
-def test_loopback_also_requires_token(no_auth_env, host):
-    with pytest.raises(SystemExit):
-        resolve_bearer_token(host)
-
-
-def test_allow_insecure_is_the_only_escape_hatch(no_auth_env, monkeypatch):
+def test_allow_insecure_is_the_only_escape_hatch(monkeypatch):
     monkeypatch.setenv("MCP_ALLOW_INSECURE", "1")
-    assert resolve_bearer_token("127.0.0.1") is None
+    assert transport.resolve_bearer_token("127.0.0.1") is None
     with pytest.raises(SystemExit):
-        resolve_bearer_token("0.0.0.0")
+        transport.resolve_bearer_token("0.0.0.0")
     monkeypatch.setenv("MCP_ALLOW_INSECURE", "0")
     with pytest.raises(SystemExit):
-        resolve_bearer_token("0.0.0.0")
+        transport.resolve_bearer_token("0.0.0.0")
 
 
 def test_configured_token_is_returned_stripped(monkeypatch):
     monkeypatch.setenv("MCP_BEARER_TOKEN", f"  {TOKEN}\n")
-    assert resolve_bearer_token("0.0.0.0") == TOKEN
+    assert transport.resolve_bearer_token("0.0.0.0") == TOKEN
 
 
-async def test_run_http_refuses_public_bind_without_token(no_auth_env):
-    """End to end: run_http() bails before it builds the app or binds a port."""
-    with pytest.raises(SystemExit) as exc:
-        await run_http(Server("ashby-test"), "0.0.0.0", 8000)
-    assert "MCP_BEARER_TOKEN" in str(exc.value)
-
-
-# ---------------------------------------------------------------------------
-# Server metadata advertised during `initialize` (from PR #11)
-# ---------------------------------------------------------------------------
+async def test_run_http_refuses_public_bind_without_token():
+    with pytest.raises(SystemExit, match="MCP_BEARER_TOKEN"):
+        await transport.run_http(Server("ashby-test"), "0.0.0.0", 8000)
 
 
 def test_server_version_matches_installed_distribution():

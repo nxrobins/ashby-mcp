@@ -39,18 +39,14 @@ async def test_write_does_not_replay_and_approval_is_spent(database, httpx_mock)
 
 async def test_receipts_bound_to_actor_target_tool_and_expiry(database, monkeypatch):
     key = approve()
-    assert not approvals.consume(
-        approvals.fingerprint("other", "create_candidate_note", NOTE, None)
-    )
-    assert not approvals.consume(approvals.fingerprint("local", "create_candidate", NOTE, None))
+    for actor, tool in [("other", "create_candidate_note"), ("local", "create_candidate")]:
+        assert not approvals.consume(approvals.fingerprint(actor, tool, NOTE, None))
     for other in ({"candidateId": "c2"}, {"isPrivate": False}, {"note": "different"}):
         assert not approvals.consume(
             approvals.fingerprint("local", "create_candidate_note", NOTE | other, None)
         )
-    assert (
-        sum(await asyncio.gather(*(asyncio.to_thread(approvals.consume, key) for _ in range(5))))
-        == 1
-    )
+    attempts = [asyncio.to_thread(approvals.consume, key) for _ in range(5)]
+    assert sum(await asyncio.gather(*attempts)) == 1
     key = approve()
     now = approvals.time.time()
     monkeypatch.setattr(approvals.time, "time", lambda: now + 301)
@@ -88,32 +84,25 @@ async def test_each_write_rejects_unknown_fields(name, database, httpx_mock, mon
     assert any(e.validator == "additionalProperties" for e in errors)
 
 
+CANDIDATE = dict(candidateId="c", sendNotifications=False)
+EVENT = dict(
+    startTime="2026-05-02T10:00:00Z",
+    endTime="2026-05-02T09:00:00Z",
+    interviewers=[{"email": "user@example.org"}],
+)
+TRANSFER = dict(applicationId="a", jobId="j", interviewStageId="s", interviewPlanId="p")
+SELECT = dict(title="Level", fieldType="ValueSelect", objectType="Candidate")
+REVERSED = dict(type="number-range", minValue=5, maxValue=4)
+FIELD = dict(objectId="c", objectType="Candidate", fieldId="f", fieldValue=REVERSED)
+
+
 @pytest.mark.parametrize(
     "name,arguments",
     [
-        ("update_candidate", {"candidateId": "c", "sendNotifications": False, "socialLinks": [{}]}),
-        (
-            "update_candidate",
-            {
-                "candidateId": "c",
-                "sendNotifications": False,
-                "location": {"country": "US", "unexpected": True},
-            },
-        ),
-        ("update_interview_schedule", {"interviewScheduleId": "s", "interviewEvent": {}}),
-        (
-            "create_interview_schedule",
-            {
-                "applicationId": "a",
-                "interviewEvents": [
-                    {
-                        "startTime": "2026-05-02T10:00:00Z",
-                        "endTime": "2026-05-02T09:00:00Z",
-                        "interviewers": [{"email": "user@example.org"}],
-                    }
-                ],
-            },
-        ),
+        ("update_candidate", dict(CANDIDATE, socialLinks=[{}])),
+        ("update_candidate", dict(CANDIDATE, location=dict(country="US", unexpected=True))),
+        ("update_interview_schedule", dict(interviewScheduleId="s", interviewEvent={})),
+        ("create_interview_schedule", dict(applicationId="a", interviewEvents=[EVENT])),
         ("get_application", {}),
         ("get_application", {"submittedFormInstanceId": "f", "expand": ["referrals"]}),
         ("list_candidates", {"limit": 0}),
@@ -123,23 +112,9 @@ async def test_each_write_rejects_unknown_fields(name, database, httpx_mock, mon
         ("search_candidates", {"email": ""}),
         ("list_interview_stage_groups", {"interviewPlanId": "obsolete"}),
         ("create_candidate_note", {"candidateId": "c", "note": "private?"}),
-        (
-            "transfer_application",
-            {"applicationId": "a", "jobId": "j", "interviewStageId": "s", "interviewPlanId": "p"},
-        ),
-        (
-            "create_custom_field",
-            {"title": "Level", "fieldType": "ValueSelect", "objectType": "Candidate"},
-        ),
-        (
-            "set_custom_field_value",
-            {
-                "objectId": "c",
-                "objectType": "Candidate",
-                "fieldId": "f",
-                "fieldValue": {"type": "number-range", "minValue": 5, "maxValue": 4},
-            },
-        ),
+        ("transfer_application", TRANSFER),
+        ("create_custom_field", SELECT),
+        ("set_custom_field_value", FIELD),
     ],
 )
 async def test_invalid_inputs_never_reach_http(database, httpx_mock, name, arguments):

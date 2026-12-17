@@ -93,20 +93,21 @@ def _resolves(schema, path):
     return True
 
 
-def _cases():
-    for tool, (_title, columns) in _LIST_FORMATS.items():
+def _views():
+    for tool, (_, columns) in _LIST_FORMATS.items():
         item = _items(_results_schema(ROUTES[tool].endpoint))
         assert item is not None, f"{tool}: results is not an array in the spec"
-        for column in columns:
-            for path in accessor_paths(column[1]):
-                yield pytest.param(item, path, id=f"{tool}:{column[0]}={path}")
+        yield tool, item, columns
     for tool, fmt in _RECORD_FORMATS.items():
-        record = _results_schema(ROUTES[tool].endpoint)
-        for path in accessor_paths(fmt.title):
-            yield pytest.param(record, path, id=f"{tool}:<title>={path}")
-        for column in fmt.fields:
-            for path in accessor_paths(column[1]):
-                yield pytest.param(record, path, id=f"{tool}:{column[0]}={path}")
+        fields = [("<title>", fmt.title), *fmt.fields]
+        yield tool, _results_schema(ROUTES[tool].endpoint), fields
+
+
+def _cases():
+    for tool, schema, fields in _views():
+        for label, accessor, *_ in fields:
+            for path in accessor_paths(accessor):
+                yield pytest.param(schema, path, id=f"{tool}:{label}={path}")
 
 
 @pytest.mark.parametrize("schema,path", list(_cases()))
@@ -115,16 +116,9 @@ def test_accessor_path_exists_in_spec(schema, path):
 
 
 def test_every_callable_accessor_declares_what_it_reads():
-    undeclared = []
-    for tool, (_title, columns) in _LIST_FORMATS.items():
-        undeclared += [
-            f"{tool}:{c[0]}" for c in columns if callable(c[1]) and not accessor_paths(c[1])
-        ]
-    for tool, fmt in _RECORD_FORMATS.items():
-        undeclared += [
-            f"{tool}:{c[0]}" for c in fmt.fields if callable(c[1]) and not accessor_paths(c[1])
-        ]
-    assert not undeclared, f"callable accessors without @reads: {undeclared}"
+    for tool, _, fields in _views():
+        for label, accessor, *_ in fields:
+            assert accessor_paths(accessor), f"{tool}:{label} lacks @reads"
 
 
 # Request contracts are independently checked against the same upstream snapshot.

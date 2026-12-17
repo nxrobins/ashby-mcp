@@ -71,7 +71,31 @@ DEPARTMENTS = {
 }
 
 
-def _job(jid, title, status, department, location, created, updated):
+def _member(uid, first, last, email, role):
+    return dict(userId=uid, firstName=first, lastName=last, email=email, role=role)
+
+
+def _credit(member):
+    return dict(
+        id=member["userId"],
+        firstName=member["firstName"],
+        lastName=member["lastName"],
+        email=member["email"],
+        globalRole="Limited Access",
+        isEnabled=True,
+        updatedAt=_iso(30),
+    )
+
+
+def _field(key, title, value):
+    return dict(id=key, title=title, value=value, isPrivate=False)
+
+
+MANAGER = _member("u_hm", "Hana", "Morales", "hm@example.com", "Hiring Manager")
+RECRUITER = _member("u_rec", "Reese", "Carter", "rec@example.com", "Recruiter")
+
+
+def _job(jid, title, status, department, location, created, updated, **details):
     return {
         "id": jid,
         "title": title,
@@ -82,6 +106,7 @@ def _job(jid, title, status, department, location, created, updated):
         "confidential": False,
         "createdAt": _iso(created),
         "updatedAt": _iso(updated),
+        **details,
     }
 
 
@@ -90,7 +115,22 @@ JOBS = [
     _job("j_eng_staff", "Staff Software Engineer", "Open", "d_eng", "loc_remote", 90, 5),
     _job("j_sales_ae_closed", "Account Executive", "Closed", "d_sales", "loc_nyc", 540, 320),
     _job("j_sales_ae_open", "Senior Account Executive", "Open", "d_sales", "loc_nyc", 60, 3),
-    _job("j_design_lead", "Design Lead", "Closed", "d_design", "loc_sf", 420, 220),
+    _job(
+        "j_design_lead",
+        "Design Lead",
+        "Closed",
+        "d_design",
+        "loc_sf",
+        420,
+        220,
+        defaultInterviewPlanId="ip_default",
+        customRequisitionId="DES-042",
+        hiringTeam=[MANAGER],
+        customFields=[_field("cf_region", "Region", "West")],
+        jobPostingIds=["post_sf", "post_remote"],
+        openedAt="2025-03-01T00:00:00Z",
+        closedAt="2025-09-01T00:00:00Z",
+    ),
     _job("j_product_hod", "Head of Product", "Closed", "d_product", "loc_sf", 360, 150),
 ]
 
@@ -106,6 +146,7 @@ def _cand(
     position: str | None = None,
     company: str | None = None,
     school: str | None = None,
+    **details,
 ) -> dict:
     """A Candidate in the shape /candidate.list and /candidate.info return.
 
@@ -148,6 +189,7 @@ def _cand(
         },
         "createdAt": _iso(created_days_ago),
         "updatedAt": _iso(max(0, created_days_ago - 5)),
+        **details,
     }
 
 
@@ -163,6 +205,9 @@ CANDIDATES = [
         company="Segment",
         school="UC Berkeley",
         tags=["Silver medalist"],
+        resumeFileHandle={"id": "file_01", "name": "Priya-Raman.pdf", "handle": "resume_token_01"},
+        creditedToUser=_credit(RECRUITER),
+        customFields=[_field("cf_language", "Language", "English")],
     ),
     _cand(
         "c_sales_02",
@@ -229,6 +274,7 @@ def _app(
     *,
     reason: str | None = None,
     source_id: str | None = None,
+    **details,
 ) -> dict:
     """An Application in the shape /application.list and /application.info return.
 
@@ -259,6 +305,7 @@ def _app(
         "archivedAt": None,
         "createdAt": _iso(created_days_ago),
         "updatedAt": _iso(max(0, created_days_ago - 15)),
+        **details,
     }
     if reason:
         app["archiveReason"] = next(r.copy() for r in ARCHIVE_REASONS if r["id"] == reason)
@@ -268,7 +315,16 @@ def _app(
 
 
 APPLICATIONS = [
-    _app("a_01", "c_sales_01", "j_sales_ae_closed", 390, reason="ar_comp"),
+    _app(
+        "a_01",
+        "c_sales_01",
+        "j_sales_ae_closed",
+        390,
+        reason="ar_comp",
+        creditedToUser=_credit(MANAGER),
+        hiringTeam=[RECRUITER],
+        customFields=[_field("cf_channel", "Channel", "Direct")],
+    ),
     _app("a_02", "c_sales_02", "j_sales_ae_closed", 370, reason="ar_timing"),
     _app("a_03", "c_sales_03", "j_sales_ae_closed", 350, reason="ar_nli"),
     _app("a_04", "c_sales_04", "j_sales_ae_closed", 330, reason="ar_performance"),
@@ -288,10 +344,7 @@ APPLICATIONS = [
     _app("a_18", "c_prod_03", "j_product_hod", 280, reason="ar_timing"),
 ]
 
-_AUTHORS = {
-    "hm@example.com": ("Hana", "Morales"),
-    "rec@example.com": ("Reese", "Carter"),
-}
+_AUTHORS = {m["email"]: (m["firstName"], m["lastName"]) for m in (MANAGER, RECRUITER)}
 
 
 def _note(nid: str, note: str, days_ago: int, author_email: str = "hm@example.com") -> dict:

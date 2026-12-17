@@ -7,7 +7,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from email.utils import format_datetime
-from unittest.mock import AsyncMock, mock_open
+from unittest.mock import AsyncMock, Mock, mock_open
 
 import httpx
 import pytest
@@ -59,15 +59,13 @@ async def test_http_server_bounds_concurrency_and_disables_access_logs(monkeypat
     else:
         monkeypatch.setenv("MCP_ALLOW_INSECURE", "1")
 
-    configs = []
-
-    async def serve(instance):
-        configs.append(instance.config)
-
+    serve = AsyncMock()
+    server_class = Mock(return_value=Mock(serve=serve))
     monkeypatch.setattr("uvicorn.Config.configure_logging", lambda self: None)
-    monkeypatch.setattr("uvicorn.Server.serve", serve)
+    monkeypatch.setattr("uvicorn.Server", server_class)
     await transport.run_http(server.server, "127.0.0.1", 9000)
-    (config,) = configs
+    serve.assert_awaited_once_with()
+    config = server_class.call_args.args[0]
     assert (config.host, config.port) == ("127.0.0.1", 9000)
     assert config.limit_concurrency == 64 and not config.access_log
 
@@ -83,12 +81,7 @@ def test_invalid_credentials_fail_even_on_loopback(monkeypatch, name, value):
 def test_retry_after_http_date_and_invalid_fallback(monkeypatch):
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-    class Clock:
-        @staticmethod
-        def now(tz):
-            return now
-
-    monkeypatch.setattr(client, "datetime", Clock)
+    monkeypatch.setattr(client, "datetime", Mock(now=Mock(return_value=now)))
     monkeypatch.setattr(client.random, "uniform", lambda low, high: 0.5)
     assert client._delay(format_datetime(now.replace(second=8), usegmt=True), 1) == 8
     assert client._delay("malformed", 1) == 0.5
@@ -149,24 +142,19 @@ def test_schema_shorthand_and_aliases_preserve_independent_nested_objects():
     assert first["additionalProperties"] is False
 
 
+NAIVE_EVENT = dict(
+    startTime="2026-03-01T11:00:00",
+    endTime="2026-03-01T12:00:00Z",
+    interviewers=[{"email": "a@example.com"}],
+)
+
+
 @pytest.mark.parametrize(
     "name, args",
     [
         ("get_candidate", {"id": " "}),
         ("list_candidates", {"createdAfter": 11, "createdBefore": 10}),
-        (
-            "create_interview_schedule",
-            {
-                "applicationId": "a",
-                "interviewEvents": [
-                    {
-                        "startTime": "2026-03-01T11:00:00",
-                        "endTime": "2026-03-01T12:00:00Z",
-                        "interviewers": [{"email": "a@example.com"}],
-                    }
-                ],
-            },
-        ),
+        ("create_interview_schedule", dict(applicationId="a", interviewEvents=[NAIVE_EVENT])),
     ],
 )
 def test_cross_field_and_identifier_validation(name, args):
@@ -185,12 +173,12 @@ async def test_unexpected_response_and_transport_errors_are_sanitized(httpx_mock
 
 
 async def test_size_limit_distinguishes_reads_from_completed_writes(
-    httpx_mock, write_access, monkeypatch
+    httpx_mock, write_access, monkeypatch, respond
 ):
     monkeypatch.setattr("ashby.handlers.MAX_OUTPUT_BYTES", 200)
     row = {"id": "x", "name": "é" * 160}
     for results in ([row], row, row):
-        httpx_mock.add_response(json={"success": True, "results": results})
+        respond(results)
     with pytest.raises(ToolError, match="First page too large"):
         await dispatch("list_all_candidates", {})
     with pytest.raises(ToolError, match="Result too large"):
@@ -200,18 +188,11 @@ async def test_size_limit_distinguishes_reads_from_completed_writes(
     assert len(httpx_mock.get_requests()) == 3
 
 
-async def test_markdown_count_walk_retains_earlier_warning(httpx_mock, monkeypatch):
+async def test_markdown_count_walk_retains_earlier_warning(respond, monkeypatch):
     monkeypatch.setenv("ASHBY_OUTPUT", "markdown")
-    httpx_mock.add_response(
-        json=dict(
-            success=True,
-            results=[{"name": "hidden"}],
-            warnings=["hidden"],
-            moreDataAvailable=True,
-            nextCursor="next",
-        )
-    )
-    httpx_mock.add_response(json=dict(success=True, results=[{"name": "hidden"}], syncToken="done"))
+    rows = [{"name": "hidden"}]
+    respond(rows, warnings=["hidden"], moreDataAvailable=True, nextCursor="next")
+    respond(rows, syncToken="done")
     result = await server.handle_call_tool("list_all_candidates", {"countOnly": True})
     text = result[0].text
     assert text.startswith("Warning:") and "Count only" in text and "hidden" not in text
@@ -226,38 +207,23 @@ def test_formatting_fallbacks_and_empty_expansions():
     assert "1, 2, 3…" in formatting.table([{"items": [1, 2, 3, 4]}], [("items", "items")])
 
 
+EVENT = dict(id="event", stageId="s")
+FIRST = "2026-01-01T00:00:00Z"
+SECOND = "2026-01-02T00:00:00Z"
+
+
 @pytest.mark.parametrize(
     "history, message",
     [
         ([], "Missing application history"),
-        ([{"id": "event", "stageId": "s"}] * 2, "duplicate history"),
-        (
-            [
-                {
-                    "id": "event",
-                    "stageId": "s",
-                    "enteredStageAt": "2026-01-02T00:00:00Z",
-                    "leftStageAt": "2026-01-01T00:00:00Z",
-                }
-            ],
-            "Invalid history timestamps",
-        ),
-        (
-            [
-                {
-                    "id": "event",
-                    "stageId": "s",
-                    "enteredStageAt": "2026-01-01T00:00:00",
-                    "leftStageAt": "2026-01-02T00:00:00Z",
-                }
-            ],
-            "Missing stage timezone",
-        ),
+        ([EVENT] * 2, "duplicate history"),
+        ([dict(EVENT, enteredStageAt=SECOND, leftStageAt=FIRST)], "Invalid history timestamps"),
+        ([dict(EVENT, enteredStageAt=FIRST[:-1], leftStageAt=SECOND)], "Missing stage timezone"),
     ],
 )
-async def test_funnel_rejects_unusable_history(history, message, httpx_mock):
-    httpx_mock.add_response(json={"success": True, "results": [{"id": "a", "job": {"id": "j"}}]})
-    httpx_mock.add_response(json={"success": True, "results": history})
+async def test_funnel_rejects_unusable_history(history, message, respond):
+    respond([{"id": "a", "job": {"id": "j"}}])
+    respond(history)
     with pytest.raises(ToolError, match=message):
         await dispatch("get_job_funnel", {"jobId": "j"})
 
@@ -277,7 +243,7 @@ async def test_funnel_never_shows_incomplete_totals(extra, message, httpx_mock):
     assert len(httpx_mock.get_requests()) == 1
 
 
-async def test_reporter_expansions_are_filtered_in_both_output_modes(monkeypatch, httpx_mock):
+async def test_reporter_expansions_are_filtered_in_both_output_modes(monkeypatch, respond):
     monkeypatch.setenv("MCP_TRANSPORT", "http")
     result = {
         "id": "a",
@@ -285,31 +251,25 @@ async def test_reporter_expansions_are_filtered_in_both_output_modes(monkeypatch
     }
     for mode in ("json", "markdown"):
         monkeypatch.setenv("ASHBY_OUTPUT", mode)
-        httpx_mock.add_response(json={"success": True, "results": result})
-        output = (
-            await dispatch("get_application", {"applicationId": "a", "expand": ["openings"]})
-        )[0].text
+        respond(result)
+        args = {"applicationId": "a", "expand": ["openings"]}
+        output = (await dispatch("get_application", args))[0].text
         assert "allowed" in output and "private" not in output
 
 
-async def test_markdown_custom_fields_and_capped_search(monkeypatch, httpx_mock):
-    monkeypatch.setenv("ASHBY_OUTPUT", "markdown")
+async def test_markdown_custom_fields_and_capped_search(markdown):
     person = {
         "id": "c",
         "name": "Mo",
         "socialLinks": [{"type": "Other", "url": "first"}, {"type": "LinkedIn", "url": "profile"}],
         "customFields": [{"title": "Range", "value": {"min": 1}}],
     }
-    httpx_mock.add_response(json={"success": True, "results": person})
-    text = (await dispatch("get_candidate", {"id": "c"}))[0].text
+    text = await markdown("get_candidate", person, {"id": "c"})
     assert "**linkedin**: profile" in text and 'Range: {"min":1}' in text
-    httpx_mock.add_response(json={"success": True, "results": [person], "moreDataAvailable": True})
-    capped = (await dispatch("search_candidates", {"name": "Mo"}))[0].text
+    capped = await markdown("search_candidates", [person], {"name": "Mo"}, moreDataAvailable=True)
     assert "Search capped" in capped and "Next cursor" not in capped
-    httpx_mock.add_response(
-        json={"success": True, "results": {"id": "a", "applicationHistory": [{}]}}
-    )
-    preview = (await dispatch("get_application", {"applicationId": "a"}))[0].text
+    history = {"id": "a", "applicationHistory": [{}]}
+    preview = await markdown("get_application", history, {"applicationId": "a"})
     assert "History preview only" in preview and "list_application_history" in preview
 
 
@@ -331,8 +291,8 @@ def test_upload_cannot_grow_past_limit_after_stat(monkeypatch, tmp_path):
         policy.read_upload("cv")
 
 
-async def test_bad_record_shape_is_never_an_empty_success(httpx_mock):
-    httpx_mock.add_response(json={"success": True, "results": []})
+async def test_bad_record_shape_is_never_an_empty_success(respond):
+    respond([])
     with pytest.raises(ToolError, match="Invalid upstream record"):
         await dispatch("get_candidate", {"id": "c"})
 

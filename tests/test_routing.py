@@ -8,176 +8,138 @@ import pytest
 from ashby.handlers import ToolError, dispatch
 
 pytestmark = pytest.mark.usefixtures("write_access")
-BASE = "https://api.ashbyhq.com"
+# Keep wire examples independent of the runtime catalog. An optional fourth
+# value specifies the exact body when the connector supplies defaults.
+CONTACT = dict(
+    name="Ada Lovelace",
+    email="ada@example.com",
+    phoneNumber="555-0100",
+    linkedInUrl="https://linkedin.com/in/ada",
+)
+TRANSFER = dict(
+    applicationId="a1",
+    jobId="j2",
+    interviewPlanId="plan-2",
+    interviewStageId="st-2",
+    startAutomaticActivities=False,
+)
+MEMBER = dict(applicationId="a1", teamMemberId="u1", roleId="r1")
+RANGE = dict(type="number-range", minValue=100000, maxValue=150000)
+FIELD = dict(objectId="c1", objectType="Candidate", fieldId="f1", fieldValue="Alice")
+SALARY = dict(objectId="j1", objectType="Job", fieldId="f-salary", fieldValue=RANGE)
 
 
-def _ok(mock, endpoint, results, **meta):
-    mock.add_response(
-        method="POST", url=BASE + endpoint, json={"success": True, "results": results, **meta}
+def event(start, end, **extra):
+    return dict(
+        startTime=f"2026-05-01T{start}:00:00.000Z",
+        endTime=f"2026-05-01T{end}:00:00.000Z",
+        interviewers=[{"email": "bob@example.com"}],
+        **extra,
     )
 
 
-# These examples are intentionally independent of the runtime route registry.
-# The optional fourth entry is the expected body when a default is injected.
 CASES = [
-    (
-        "create_candidate",
-        "/candidate.create",
-        {
-            "name": "Ada Lovelace",
-            "email": "ada@example.com",
-            "phoneNumber": "555-0100",
-            "linkedInUrl": "https://linkedin.com/in/ada",
-        },
-    ),
-    ("search_candidates", "/candidate.search", {"name": "Ada"}),
-    ("list_candidates", "/candidate.list", {"limit": 25, "cursor": "abc"}),
-    ("get_candidate", "/candidate.info", {"id": "cand-123"}),
+    ("create_candidate", "/candidate.create", CONTACT),
+    ("search_candidates", "/candidate.search", dict(name="Ada")),
+    ("list_candidates", "/candidate.list", dict(limit=25, cursor="abc")),
+    ("get_candidate", "/candidate.info", dict(id="cand-123")),
     (
         "update_candidate",
         "/candidate.update",
-        {"candidateId": "cand-123", "email": "new@example.com", "sendNotifications": False},
+        dict(candidateId="cand-123", email="new@example.com", sendNotifications=False),
     ),
-    ("add_candidate_tag", "/candidate.addTag", {"candidateId": "c1", "tagId": "t1"}),
-    ("list_candidate_tags", "/candidateTag.list", {"includeArchived": True}),
-    ("add_candidate_to_project", "/candidate.addProject", {"candidateId": "c1", "projectId": "p1"}),
+    ("add_candidate_tag", "/candidate.addTag", dict(candidateId="c1", tagId="t1")),
+    ("list_candidate_tags", "/candidateTag.list", dict(includeArchived=True)),
+    ("add_candidate_to_project", "/candidate.addProject", dict(candidateId="c1", projectId="p1")),
     (
         "create_candidate_note",
         "/candidate.createNote",
-        {"candidateId": "c1", "note": "hello", "isPrivate": False},
+        dict(candidateId="c1", note="hello", isPrivate=False),
     ),
-    ("list_candidate_notes", "/candidate.listNotes", {"candidateId": "c1"}),
-    ("list_candidate_client_info", "/candidate.listClientInfo", {"candidateId": "c1"}),
-    ("anonymize_candidate", "/candidate.anonymize", {"candidateId": "c1"}),
-    ("get_project", "/project.info", {"projectId": "p1"}),
-    ("list_projects", "/project.list", {"limit": 10}),
-    ("search_projects", "/project.search", {"title": "BizOps"}),
-    ("get_custom_field", "/customField.info", {"customFieldId": "cf-1"}),
+    ("list_candidate_notes", "/candidate.listNotes", dict(candidateId="c1")),
+    ("list_candidate_client_info", "/candidate.listClientInfo", dict(candidateId="c1")),
+    ("anonymize_candidate", "/candidate.anonymize", dict(candidateId="c1")),
+    ("get_project", "/project.info", dict(projectId="p1")),
+    ("list_projects", "/project.list", dict(limit=10)),
+    ("search_projects", "/project.search", dict(title="BizOps")),
+    ("get_custom_field", "/customField.info", dict(customFieldId="cf-1")),
     (
         "create_custom_field",
         "/customField.create",
-        {"title": "Referral Source", "fieldType": "String", "objectType": "Candidate"},
+        dict(title="Referral Source", fieldType="String", objectType="Candidate"),
     ),
-    (
-        "set_custom_field_value",
-        "/customField.setValue",
-        {"objectId": "c1", "objectType": "Candidate", "fieldId": "f1", "fieldValue": "Alice"},
-    ),
-    (
-        "set_custom_field_value",
-        "/customField.setValue",
-        {
-            "objectId": "j1",
-            "objectType": "Job",
-            "fieldId": "f-salary",
-            "fieldValue": {"type": "number-range", "minValue": 100000, "maxValue": 150000},
-        },
-    ),
-    ("create_job", "/job.create", {"title": "SWE", "teamId": "t1", "locationId": "l1"}),
-    ("search_jobs", "/job.search", {"title": "Engineer"}),
-    ("list_jobs", "/job.list", {}, {"status": ["Open"]}),
-    ("list_jobs", "/job.list", {"status": ["Closed", "Archived"]}),
-    ("get_job", "/job.info", {"id": "j1"}),
-    ("update_job", "/job.update", {"jobId": "j1", "title": "New title"}),
-    ("set_job_status", "/job.setStatus", {"jobId": "j1", "status": "Closed"}),
+    ("set_custom_field_value", "/customField.setValue", FIELD),
+    ("set_custom_field_value", "/customField.setValue", SALARY),
+    ("create_job", "/job.create", dict(title="SWE", teamId="t1", locationId="l1")),
+    ("search_jobs", "/job.search", dict(title="Engineer")),
+    ("list_jobs", "/job.list", {}, dict(status=["Open"])),
+    ("list_jobs", "/job.list", dict(status=["Closed", "Archived"])),
+    ("get_job", "/job.info", dict(id="j1")),
+    ("update_job", "/job.update", dict(jobId="j1", title="New title")),
+    ("set_job_status", "/job.setStatus", dict(jobId="j1", status="Closed")),
     (
         "create_application",
         "/application.create",
-        {"candidateId": "c1", "jobId": "j1", "sourceId": "s1"},
+        dict(candidateId="c1", jobId="j1", sourceId="s1"),
     ),
-    ("list_applications", "/application.list", {"status": "Active", "limit": 50}),
-    ("get_application", "/application.info", {"applicationId": "a1", "expand": ["openings"]}),
+    ("list_applications", "/application.list", dict(status="Active", limit=50)),
+    ("get_application", "/application.info", dict(applicationId="a1", expand=["openings"])),
     (
         "update_application",
         "/application.update",
-        {"applicationId": "a1", "sourceId": "s2", "sendNotifications": False},
+        dict(applicationId="a1", sourceId="s2", sendNotifications=False),
     ),
     (
         "change_application_stage",
         "/application.changeStage",
-        {"applicationId": "a1", "interviewStageId": "st1"},
+        dict(applicationId="a1", interviewStageId="st1"),
     ),
     (
         "change_application_source",
         "/application.changeSource",
-        {"applicationId": "a1", "sourceId": "s1"},
+        dict(applicationId="a1", sourceId="s1"),
     ),
-    (
-        "transfer_application",
-        "/application.transfer",
-        {
-            "applicationId": "a1",
-            "jobId": "j2",
-            "interviewPlanId": "plan-2",
-            "interviewStageId": "st-2",
-            "startAutomaticActivities": False,
-        },
-    ),
-    (
-        "add_application_hiring_team_member",
-        "/application.addHiringTeamMember",
-        {"applicationId": "a1", "teamMemberId": "u1", "roleId": "r1"},
-    ),
-    (
-        "remove_application_hiring_team_member",
-        "/application.removeHiringTeamMember",
-        {"applicationId": "a1", "teamMemberId": "u1", "roleId": "r1"},
-    ),
-    ("get_interview", "/interview.info", {"id": "iv1"}),
-    ("list_interviews", "/interview.list", {"includeArchived": False}),
+    ("transfer_application", "/application.transfer", TRANSFER),
+    ("add_application_hiring_team_member", "/application.addHiringTeamMember", MEMBER),
+    ("remove_application_hiring_team_member", "/application.removeHiringTeamMember", MEMBER),
+    ("get_interview", "/interview.info", dict(id="iv1")),
+    ("list_interviews", "/interview.list", dict(includeArchived=False)),
     (
         "create_interview_schedule",
         "/interviewSchedule.create",
-        {
-            "applicationId": "a1",
-            "interviewEvents": [
-                {
-                    "startTime": "2026-05-01T15:00:00.000Z",
-                    "endTime": "2026-05-01T16:00:00.000Z",
-                    "interviewers": [{"email": "bob@example.com"}],
-                }
-            ],
-        },
+        dict(applicationId="a1", interviewEvents=[event(15, 16)]),
     ),
-    ("list_interview_schedules", "/interviewSchedule.list", {"applicationId": "a1"}),
+    ("list_interview_schedules", "/interviewSchedule.list", dict(applicationId="a1")),
     (
         "update_interview_schedule",
         "/interviewSchedule.update",
-        {
-            "interviewScheduleId": "sch-1",
-            "interviewEvent": {
-                "interviewEventId": "ev-1",
-                "startTime": "2026-05-01T17:00:00.000Z",
-                "endTime": "2026-05-01T18:00:00.000Z",
-                "interviewers": [{"email": "bob@example.com"}],
-            },
-        },
+        dict(interviewScheduleId="sch-1", interviewEvent=event(17, 18, interviewEventId="ev-1")),
     ),
     (
         "cancel_interview_schedule",
         "/interviewSchedule.cancel",
-        {"id": "sch-1", "allowReschedule": True},
+        dict(id="sch-1", allowReschedule=True),
     ),
     (
         "list_interview_events",
         "/interviewEvent.list",
-        {"interviewScheduleId": "sch-1", "expand": ["interview"]},
+        dict(interviewScheduleId="sch-1", expand=["interview"]),
     ),
-    ("list_interview_plans", "/interviewPlan.list", {"includeArchived": True}),
-    ("list_interview_stages", "/interviewStage.list", {"interviewPlanId": "plan-1"}),
-    ("get_interview_stage", "/interviewStage.info", {"interviewStageId": "st-1"}),
+    ("list_interview_plans", "/interviewPlan.list", dict(includeArchived=True)),
+    ("list_interview_stages", "/interviewStage.list", dict(interviewPlanId="plan-1")),
+    ("get_interview_stage", "/interviewStage.info", dict(interviewStageId="st-1")),
     ("list_interview_stage_groups", "/interviewStageGroup.list", {}),
-    ("list_sources", "/source.list", {}, {"includeArchived": False}),
-    ("list_sources", "/source.list", {"includeArchived": True}),
-    ("list_application_feedback", "/applicationFeedback.list", {"applicationId": "a1"}),
+    ("list_sources", "/source.list", {}, dict(includeArchived=False)),
+    ("list_sources", "/source.list", dict(includeArchived=True)),
+    ("list_application_feedback", "/applicationFeedback.list", dict(applicationId="a1")),
 ]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
-async def test_json_route(case, httpx_mock):
+async def test_json_route(case, httpx_mock, respond):
     name, endpoint, args, *override = case
     listing = name.startswith(("list_", "search_"))
-    _ok(httpx_mock, endpoint, [] if listing else {})
+    respond([] if listing else {}, path=endpoint)
     expected = deepcopy(override[0] if override else args)
     await dispatch(name, args)
     request = httpx_mock.get_request()
@@ -191,11 +153,11 @@ async def test_json_route(case, httpx_mock):
         ("uploadFile", "file", "doc.txt", b"hello"),
     ],
 )
-async def test_upload(endpoint, part, filename, data, httpx_mock, tmp_path, monkeypatch):
+async def test_upload(endpoint, part, filename, data, httpx_mock, tmp_path, monkeypatch, respond):
     monkeypatch.setenv("ASHBY_UPLOAD_DIR", str(tmp_path))
     path = tmp_path / filename
     path.write_bytes(data)
-    _ok(httpx_mock, "/candidate." + endpoint, {})
+    respond({}, path="/candidate." + endpoint)
     await dispatch("upload_candidate_" + part, {"candidateId": "c1", "file_path": str(path)})
     request = httpx_mock.get_request()
     assert request.headers["content-type"].startswith("multipart/form-data")
@@ -206,13 +168,13 @@ async def test_upload(endpoint, part, filename, data, httpx_mock, tmp_path, monk
 @pytest.mark.parametrize(
     "kind,ids", [(None, ["f1", "f2", "f3"]), ("Candidate", ["f1", "f3"]), ("Job", [])]
 )
-async def test_filter_fields_locally(kind, ids, httpx_mock, call_tool):
+async def test_filter_fields_locally(kind, ids, httpx_mock, call_tool, respond):
     rows = [
         {"id": "f1", "objectType": "Candidate", "title": "Referred By"},
         {"id": "f2", "objectType": "Application", "title": "Offer Amount"},
         {"id": "f3", "objectType": "Candidate", "title": "Source Detail"},
     ]
-    _ok(httpx_mock, "/customField.list", rows, moreDataAvailable=True, nextCursor="more")
+    respond(rows, path="/customField.list", moreDataAvailable=True, nextCursor="more")
     args = {"objectType": kind, "limit": 100} if kind else {}
     result = await call_tool("list_custom_fields", args)
     assert json.loads(httpx_mock.get_request().content) == ({"limit": 100} if kind else {})
@@ -220,11 +182,10 @@ async def test_filter_fields_locally(kind, ids, httpx_mock, call_tool):
     assert result["nextCursor"] == "more"
 
 
-async def test_list_all_candidates_single_page(httpx_mock, call_tool):
-    _ok(
-        httpx_mock,
-        "/candidate.list",
+async def test_list_all_candidates_single_page(respond, call_tool):
+    respond(
         [{"id": "c1"}, {"id": "c2"}],
+        path="/candidate.list",
         moreDataAvailable=False,
         syncToken="sync-1",
     )
@@ -234,13 +195,14 @@ async def test_list_all_candidates_single_page(httpx_mock, call_tool):
     assert result["syncToken"] == "sync-1"
 
 
-async def test_list_all_candidates_marks_truncation_at_page_cap(httpx_mock, call_tool, monkeypatch):
+async def test_list_all_candidates_marks_truncation_at_page_cap(
+    httpx_mock, call_tool, monkeypatch, respond
+):
     monkeypatch.setattr("ashby.handlers._LIST_ALL_MAX_PAGES", 2)
     for i in (1, 2):
-        _ok(
-            httpx_mock,
-            "/candidate.list",
+        respond(
             [{"id": f"c{i}"}],
+            path="/candidate.list",
             moreDataAvailable=True,
             nextCursor=f"cursor-{i + 1}",
             syncToken="partial",
@@ -252,51 +214,33 @@ async def test_list_all_candidates_marks_truncation_at_page_cap(httpx_mock, call
 
 
 @pytest.mark.parametrize("error", [True, False])
-async def test_auto_pagination_checks_every_page(httpx_mock, call_tool, error):
-    _ok(
-        httpx_mock, "/candidate.list", [{"id": "c1"}], moreDataAvailable=True, nextCursor="cursor-2"
-    )
+async def test_auto_pagination_checks_every_page(httpx_mock, call_tool, error, respond, api_error):
+    respond([{"id": "c1"}], path="/candidate.list", moreDataAvailable=True, nextCursor="cursor-2")
     if error:
-        httpx_mock.add_response(
-            method="POST",
-            url=BASE + "/candidate.list",
-            json={"success": False, "errors": ["invalid_cursor"]},
-        )
+        api_error("/candidate.list", "invalid_cursor")
         with pytest.raises(
             ToolError, match="^Ashby returned an error for list_all_candidates: .*invalid_cursor"
         ):
             await dispatch("list_all_candidates", {})
     else:
-        _ok(httpx_mock, "/candidate.list", [{"id": "c2"}], moreDataAvailable=False)
+        respond([{"id": "c2"}], path="/candidate.list", moreDataAvailable=False)
         assert (await call_tool("list_all_candidates", {}))["total"] == 2
     _, second = httpx_mock.get_requests()
     assert json.loads(second.content)["cursor"] == "cursor-2"
 
 
-async def test_auth_uses_http_basic(httpx_mock, call_tool, ashby_client):
-    """Every request must carry HTTP Basic auth built from the loaded
-    API key — regardless of what value that key actually has, the
-    shape must be `Basic base64(api_key:)`."""
+async def test_auth_uses_http_basic(httpx_mock, call_tool, ashby_client, respond):
     import base64
 
-    _ok(httpx_mock, "/candidate.search", [])
+    respond([], path="/candidate.search")
     await call_tool("search_candidates", {"name": "x"})
     sent_auth = httpx_mock.get_request().headers["authorization"]
     expected = "Basic " + base64.b64encode(f"{ashby_client.api_key}:".encode()).decode()
     assert sent_auth == expected
 
 
-async def test_error_response_surfaced_to_caller(httpx_mock):
-    """Ashby reports validation/permission failures as HTTP 200 with
-    `success: false`. That must surface as a tool *error* carrying the
-    sanitized diagnostic — never as content that looks like a result. This
-    is JSON mode; markdown mode is covered in test_formatting.py."""
-    httpx_mock.add_response(
-        method="POST",
-        url=f"{BASE}/candidate.search",
-        json={"success": False, "errors": ["invalid_input"]},
-        status_code=200,
-    )
+async def test_error_response_surfaced_to_caller(api_error):
+    api_error("/candidate.search", "invalid_input")
     with pytest.raises(ToolError) as exc_info:
         await dispatch("search_candidates", {"name": "x"})
     text = str(exc_info.value)
@@ -305,7 +249,5 @@ async def test_error_response_surfaced_to_caller(httpx_mock):
 
 
 async def test_unknown_tool_is_a_tool_error():
-    """Unknown names fail as a ToolError (→ MCP `isError: true`) with a
-    readable message — not a crash, and not a successful-looking string."""
     with pytest.raises(ToolError, match="Unknown tool"):
         await dispatch("definitely_not_a_tool", {})

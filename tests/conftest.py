@@ -1,11 +1,4 @@
-"""Shared fixtures for the Ashby MCP test suite.
-
-`pytest-httpx` intercepts outbound HTTP traffic — no real API calls
-leave the process. A dummy ASHBY_API_KEY is set so the client's lazy
-connect() succeeds; the value doesn't matter because the mock never
-validates it. Live tests (marked `live`) pick up the real key from
-the environment.
-"""
+"""Use synthetic credentials unless a test opts into a live sandbox explicitly."""
 
 import json
 import os
@@ -23,21 +16,43 @@ os.environ["ASHBY_OUTPUT"] = "json"
 from ashby.client import ashby_client as _module_client  # noqa: E402
 from ashby.handlers import ToolError, dispatch  # noqa: E402
 
-# Hardening knobs read by policy.py / transport.py. Every test starts from
-# the permissive stdio defaults, whatever the developer's shell exports;
-# tests that exercise a knob set it explicitly with monkeypatch.
-_POLICY_ENV = (
-    "MCP_TRANSPORT",
-    "ASHBY_READ_ONLY",
-    "ASHBY_UPLOAD_DIR",
-    "MCP_BEARER_TOKEN",
-    "MCP_ALLOW_INSECURE",
-    "MCP_USERS",
-    "MCP_ALLOWED_ORIGINS",
-    "MCP_ALLOWED_HOSTS",
-    "RENDER_EXTERNAL_HOSTNAME",
-    "ASHBY_APPROVAL_DB",
-)
+_POLICY_ENV = """
+    MCP_TRANSPORT ASHBY_READ_ONLY ASHBY_UPLOAD_DIR MCP_BEARER_TOKEN MCP_ALLOW_INSECURE
+    MCP_USERS MCP_ALLOWED_ORIGINS MCP_ALLOWED_HOSTS RENDER_EXTERNAL_HOSTNAME ASHBY_APPROVAL_DB
+""".split()
+BASE = "https://api.ashbyhq.com"
+
+
+@pytest.fixture
+def respond(httpx_mock):
+    """Queue POST responses. Wire tests supply independent expected endpoint paths."""
+
+    def queue(results, *, path=None, **metadata):
+        body = {"success": True, "results": results, **metadata}
+        httpx_mock.add_response(method="POST", url=BASE + path if path else None, json=body)
+
+    return queue
+
+
+@pytest.fixture
+def api_error(httpx_mock):
+    def queue(path, code, status=200, **extra):
+        body = {"success": False, "errors": [code], **extra}
+        httpx_mock.add_response(method="POST", url=BASE + path, status_code=status, json=body)
+
+    return queue
+
+
+@pytest.fixture
+def markdown(monkeypatch, respond):
+    monkeypatch.setenv("ASHBY_OUTPUT", "markdown")
+
+    async def render(tool, results, args=None, **metadata):
+        respond(results, **metadata)
+        (content,) = await dispatch(tool, args or {})
+        return content.text
+
+    return render
 
 
 def pytest_addoption(parser):

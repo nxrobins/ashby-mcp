@@ -105,6 +105,8 @@ uvx --from dist/*.whl ashby-mcp </dev/null
 
 The wheel smoke check resolves compatible dependency ranges. Use the frozen checkout for repeatable deployments. The default suite uses synthetic data and loopback servers. To deliberately exercise read-only live checks, export a dedicated sandbox `ASHBY_TEST_API_KEY` through your secret manager and run `uv run --no-sync pytest --live -m live`. [Model evaluations](evals/README.md) are separate and billable.
 
+The default suite also runs [six mutation tests](tests/test_mutations.py). Each checks that a specific regression in a temporary copy of the package triggers the expected test failure. If a refactor changes a targeted expression, update its replacement pair and run `uv run --no-sync pytest tests/test_mutations.py`.
+
 [CI](.github/workflows/ci.yml) checks the lock, installation, lint, tests and all locked dependency groups. A weekly and manual job also checks the published schema.
 
 ### Change a tool

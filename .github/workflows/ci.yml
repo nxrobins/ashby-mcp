@@ -37,7 +37,7 @@ jobs:
       - name: Audit all locked groups
         run: |
           uv export --frozen --all-groups --no-emit-project --format requirements-txt > "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit -r "$RUNNER_TEMP/requirements.txt" --no-deps
+          uvx pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --require-hashes
 
   contract:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

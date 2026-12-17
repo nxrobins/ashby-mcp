@@ -1,103 +1,42 @@
-"""Live smoke tests against the real Ashby API.
-
-These hit only **read-only** endpoints so the tests can never corrupt
-workspace data. They exist to catch contract drift — if Ashby changes
-a field name or a pagination shape, these tests fail before anyone
-sees a silently-broken tool.
-
-Opt-in only:  `uv run pytest -m live`
-Skipped if `ASHBY_API_KEY` looks like the dummy unit-test key.
-"""
-
-import os
+"""Opt-in read-only smoke tests. Requires --live and a sandbox ASHBY_TEST_API_KEY."""
 
 import pytest
 
-pytestmark = [pytest.mark.live]
+pytestmark = pytest.mark.live
 
 
-def _has_real_key() -> bool:
-    key = os.environ.get("ASHBY_API_KEY", "")
-    return bool(key) and key != "test-key-not-real"
+async def _read(call_tool, name, args):
+    result = await call_tool(name, args)
+    if isinstance(result, str) and "HTTP 403" in result:
+        pytest.skip(f"{name} outside the test key's permissions")
+    if not isinstance(result, dict) or result.get("success") is not True:
+        pytest.fail(f"{name} failed to return a success envelope")
+    return result["results"]
 
 
-_skip_reason = "ASHBY_API_KEY not set to a real value — live suite skipped"
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("list_candidates", {"limit": 1}),
+        ("list_jobs", {"limit": 1}),
+        ("list_projects", {"limit": 1}),
+        ("list_custom_fields", {"objectType": "Candidate", "limit": 100}),
+        ("list_candidate_tags", {"limit": 5}),
+        ("list_interviews", {"limit": 1}),
+        ("list_interview_plans", {}),
+    ],
+)
+async def test_live_list(call_tool, name, args):
+    rows = await _read(call_tool, name, args)
+    assert isinstance(rows, list)
+    if name == "list_custom_fields":
+        assert all(row.get("objectType") == "Candidate" for row in rows)
 
 
-def _assert_ok_or_skip_on_403(result, tool_name: str) -> dict:
-    """Live tests run against a real API key whose permissions we don't
-    control, and Ashby occasionally returns transient 5xx. Skip rather
-    than fail in both cases — the code is correct either way."""
-    if isinstance(result, str):
-        if "403" in result:
-            pytest.skip(f"{tool_name}: API key lacks permission ({result})")
-        if "5" in result and "Server Error" in result:
-            pytest.skip(f"{tool_name}: transient upstream error ({result})")
-    assert isinstance(result, dict), (
-        f"{tool_name} returned unexpected type: {type(result)} ({result!r})"
-    )
-    assert result.get("success") is True, f"{tool_name} returned {result}"
-    return result
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_candidates(call_tool):
-    result = await call_tool("list_candidates", {"limit": 1})
-    res = _assert_ok_or_skip_on_403(result, "list_candidates")
-    assert isinstance(res.get("results"), list)
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_jobs(call_tool):
-    res = _assert_ok_or_skip_on_403(await call_tool("list_jobs", {"limit": 1}), "list_jobs")
-    assert isinstance(res.get("results"), list)
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_projects(call_tool):
-    res = _assert_ok_or_skip_on_403(await call_tool("list_projects", {"limit": 1}), "list_projects")
-    assert isinstance(res.get("results"), list)
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_custom_fields_candidate_filter(call_tool):
-    """Verifies both the endpoint and the client-side objectType filter."""
-    res = _assert_ok_or_skip_on_403(
-        await call_tool("list_custom_fields", {"objectType": "Candidate", "limit": 100}),
-        "list_custom_fields",
-    )
-    for field in res.get("results", []):
-        assert field.get("objectType") == "Candidate"
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_candidate_tags(call_tool):
-    _assert_ok_or_skip_on_403(
-        await call_tool("list_candidate_tags", {"limit": 5}), "list_candidate_tags"
-    )
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_interviews(call_tool):
-    _assert_ok_or_skip_on_403(await call_tool("list_interviews", {"limit": 1}), "list_interviews")
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
-async def test_live_list_interview_plans(call_tool):
-    _assert_ok_or_skip_on_403(await call_tool("list_interview_plans", {}), "list_interview_plans")
-
-
-@pytest.mark.skipif(not _has_real_key(), reason=_skip_reason)
 async def test_live_get_candidate_roundtrip(call_tool):
-    """List → info: ensure list results can actually be fed back into info."""
-    listing = await call_tool("list_candidates", {"limit": 1})
-    if isinstance(listing, str) and "403" in listing:
-        pytest.skip(f"list_candidates lacks permission: {listing}")
-    results = listing.get("results") or []
-    if not results:
+    rows = await _read(call_tool, "list_candidates", {"limit": 1})
+    if not rows:
         pytest.skip("Workspace has no candidates to round-trip")
-    candidate_id = results[0]["id"]
-    detail = _assert_ok_or_skip_on_403(
-        await call_tool("get_candidate", {"id": candidate_id}), "get_candidate"
-    )
-    assert detail.get("results", {}).get("id") == candidate_id
+    candidate_id = rows[0]["id"]
+    detail = await _read(call_tool, "get_candidate", {"id": candidate_id})
+    assert detail["id"] == candidate_id

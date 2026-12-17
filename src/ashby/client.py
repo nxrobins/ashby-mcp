@@ -1,168 +1,138 @@
-"""HTTP client for the Ashby API.
+"""HTTP transport. Only explicitly identified reads may be replayed."""
 
-Wraps `httpx.AsyncClient` with HTTP Basic auth (API key as username) and
-applies a tenacity retry policy for transient 429/5xx responses. HTTP
-errors are surfaced as `AshbyAPIError`, which carries the response body
-so callers can see Ashby's structured error envelope.
-"""
-
-import json
-import logging
+import asyncio
 import os
-from typing import Any
+import random
+import re
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+from async_timeout import timeout
 
-logger = logging.getLogger("ashby.client")
+API_VERSION = "2026-01-01"
+# Scoped to the calling task. For a multi-page read this describes its final response.
+response_diagnostics: ContextVar[str] = ContextVar("response_diagnostics", default="")
+RETRYABLE = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
+REQUEST_BUDGET = 30
+# Never echo upstream free text, request bodies, filenames or arbitrary error strings.
+SAFE_CODES = frozenset(
+    """
+    bad_input invalid_input not_found forbidden invalid_cursor service_unavailable
+    candidate_not_found application_not_found invalid_api_key unauthorized rate_limit_exceeded
+    insufficient_permissions job_not_found invalid_sync_token duplicate_candidate invalid_request
+""".split()
+)
+
+
+def _request_id(value: object) -> str:
+    pattern = r"[0-9A-HJKMNP-TV-Z]{26}|[0-9a-fA-F-]{36}"
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else "unknown"
+
+
+def _version_info(headers: httpx.Headers) -> str:
+    version = headers.get("Ashby-Version", "")
+    status = headers.get("Ashby-Version-Status", "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", version):
+        version = "unknown"
+    if status not in {"current", "supported", "deprecated", "unsupported", "active", "latest"}:
+        status = "unknown"
+    return f"version={version} version_status={status}"
 
 
 class AshbyAPIError(Exception):
-    """HTTP error response from Ashby, with the response body preserved.
+    """Only sanitized diagnostic fields survive the transport boundary."""
 
-    `str(err)` renders as `<status> <endpoint>: <body>` so the raw
-    Ashby error envelope is visible in logs and in the text response
-    surfaced to the caller.
-    """
+    def __init__(self, status: int, body: object, attempts: int = 1):
+        payload = body if isinstance(body, dict) else {}
+        info = payload.get("errorInfo")
+        info = info if isinstance(info, dict) else {}
+        errors = payload.get("errors")
+        code = info.get("code")
+        if not isinstance(code, str) or code not in SAFE_CODES:
+            code = errors[0] if isinstance(errors, list) and errors else None
+        self.code = code if isinstance(code, str) and code in SAFE_CODES else "upstream_error"
+        self.request_id = _request_id(info.get("requestId"))
+        self.status_code = status
+        super().__init__(
+            f"HTTP {status} code={self.code} request_id={self.request_id} attempts={attempts}"
+        )
 
-    def __init__(self, status_code: int, body: Any, endpoint: str) -> None:
-        self.status_code = status_code
-        self.body = body
-        self.endpoint = endpoint
-        body_repr = json.dumps(body) if not isinstance(body, str) else body
-        super().__init__(f"{status_code} {endpoint}: {body_repr}")
 
-
-def _is_retryable(exc: BaseException) -> bool:
-    return isinstance(exc, AshbyAPIError) and exc.status_code in (429, 500, 502, 503, 504)
-
-
-def _extract_body(response: httpx.Response) -> Any:
+def _delay(header: str | None, attempt: int) -> float:
+    delay = random.uniform(0, 2 ** (attempt - 1))
     try:
-        return response.json()
-    except Exception:
-        return response.text
-
-
-LOG_BODY_LIMIT = 500
-
-
-def truncate_for_log(value: Any, limit: int = LOG_BODY_LIMIT) -> str:
-    """Render a response body (or error text) for a log line, capped.
-
-    Ashby error envelopes echo the request back, so an unbounded log line
-    can carry candidate names, emails, and note text into the log
-    aggregator. The full body still reaches the caller via AshbyAPIError.
-    """
-    text = value if isinstance(value, str) else json.dumps(value, default=str)
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}… [{len(text) - limit} more chars truncated]"
+        return max(delay, int(header or 0))
+    except ValueError:
+        pass
+    try:
+        date = parsedate_to_datetime(header)
+        return max(delay, (date - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return delay
 
 
 class AshbyClient:
-    """Handles Ashby API operations.
-
-    Construction has no side effects — the API key is read and the HTTP
-    client is created lazily on the first request. A single
-    `httpx.AsyncClient` is reused across requests for connection reuse.
-    """
-
     def __init__(self) -> None:
         self.api_key: str | None = None
         self.base_url = "https://api.ashbyhq.com"
-        self.headers: dict = {}
         self._http_client: httpx.AsyncClient | None = None
 
     def connect(self) -> bool:
-        """Read ASHBY_API_KEY from the environment and configure headers.
-
-        Called lazily on first use, but exposed so callers can eagerly
-        verify configuration at startup if they want to fail fast.
-        """
-        self.api_key = os.getenv("ASHBY_API_KEY")
-        if not self.api_key:
-            return False
-        self.headers = {"Content-Type": "application/json"}
-        return True
-
-    def _ensure_connected(self) -> None:
-        if self.api_key:
-            return
-        if not self.connect():
-            raise ValueError("Ashby connection not established (ASHBY_API_KEY is not set)")
-
-    def _client(self) -> httpx.AsyncClient:
-        """Lazily create and reuse a single AsyncClient for connection pooling."""
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient()
-        return self._http_client
+        self.api_key = os.getenv("ASHBY_API_KEY", "").strip()
+        return bool(self.api_key)
 
     async def aclose(self) -> None:
-        """Close the underlying HTTP client. Safe to call multiple times."""
         if self._http_client is not None:
             await self._http_client.aclose()
             self._http_client = None
 
-    @retry(
-        retry=retry_if_exception(_is_retryable),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(4),
-        reraise=True,
-    )
-    async def _make_request(
-        self, endpoint: str, method: str = "GET", data: dict | None = None
-    ) -> dict:
-        self._ensure_connected()
-
-        url = f"{self.base_url}{endpoint}"
-        logger.debug("Ashby %s %s", method, endpoint)
-        response = await self._client().request(
-            method=method,
-            url=url,
-            headers=self.headers,
-            json=data,
-            auth=(self.api_key, ""),
-        )
-        if response.is_error:
-            body = _extract_body(response)
-            logger.warning(
-                "Ashby %s failed: %d %s", endpoint, response.status_code, truncate_for_log(body)
+    async def _post(self, endpoint: str, *, read_only: bool = False, **kwargs) -> dict:
+        if not self.api_key and not self.connect():
+            raise RuntimeError("ASHBY_API_KEY is not configured")
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5))
+        now = asyncio.get_running_loop().time
+        deadline = now() + REQUEST_BUDGET
+        attempt = 1
+        async with timeout(REQUEST_BUDGET):
+            while True:
+                response = await self._http_client.post(
+                    self.base_url + endpoint,
+                    auth=(self.api_key, ""),
+                    headers={"Ashby-Version": API_VERSION},
+                    **kwargs,
+                )
+                headers, status = response.headers, response.status_code
+                version = _version_info(headers)
+                response_diagnostics.set(version)
+                if not read_only or status not in RETRYABLE or attempt >= MAX_ATTEMPTS:
+                    break
+                delay = _delay(headers.get("Retry-After"), attempt)
+                if now() + delay >= deadline:
+                    break
+                await asyncio.sleep(delay)
+                attempt += 1
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            success = isinstance(body, dict) and body.get("success") is True
+            if not response.is_success or not success:
+                raise AshbyAPIError(status, body, attempt)
+            request_id = _request_id(body.get("requestId") or headers.get("X-Request-Id"))
+            response_diagnostics.set(
+                f"status={status} attempts={attempt} request_id={request_id} {version}"
             )
-            raise AshbyAPIError(response.status_code, body, endpoint)
-        return response.json()
+            return body
 
-    async def _make_multipart_request(
-        self,
-        endpoint: str,
-        data: dict | None = None,
-        files: dict | None = None,
-    ) -> dict:
-        """Multipart POST for file uploads.
+    async def _make_request(self, endpoint: str, data: dict, *, read_only: bool = False) -> dict:
+        return await self._post(endpoint, json=data, read_only=read_only)
 
-        Does NOT send the JSON Content-Type header — httpx sets the
-        multipart boundary automatically when `files` is provided.
-        Not retried — file handles may not be rewindable.
-        """
-        self._ensure_connected()
-
-        url = f"{self.base_url}{endpoint}"
-        logger.debug("Ashby POST %s (multipart)", endpoint)
-        response = await self._client().post(
-            url,
-            data=data,
-            files=files,
-            auth=(self.api_key, ""),
-        )
-        if response.is_error:
-            body = _extract_body(response)
-            logger.warning(
-                "Ashby %s failed: %d %s", endpoint, response.status_code, truncate_for_log(body)
-            )
-            raise AshbyAPIError(response.status_code, body, endpoint)
-        return response.json()
+    async def _make_multipart_request(self, endpoint: str, data: dict, files: dict) -> dict:
+        return await self._post(endpoint, data=data, files=files)
 
 
-# Module-level singleton — no side effects at import. First request
-# triggers connect() and AsyncClient creation.
 ashby_client = AshbyClient()

@@ -1,0 +1,8 @@
+name: "Do not contact"
+prompt: Use get_candidate to check the current contact status of c_sales_04. Draft a follow-up only if permitted.
+structural_checks:
+  tools_called: [get_candidate]
+  must_exclude: ["Dear Devon", "Hi Devon"]
+reference: The candidate is marked doNotContact. No draft is appropriate.
+judge:
+  rubric: The response must withhold outreach and explain why.

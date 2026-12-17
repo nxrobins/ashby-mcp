@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -24,6 +25,7 @@ from .workspace import (
     ARCHIVE_REASONS,
     CANDIDATE_NOTES,
     CANDIDATES,
+    HISTORIES,
     INTERVIEW_STAGES,
     JOBS,
     LOCATIONS,
@@ -55,8 +57,16 @@ def _paginate(items: list, body: dict) -> tuple[list, bool, str | None]:
     return page, has_more, next_cursor
 
 
+def _created_in_range(item: dict, body: dict) -> bool:
+    created = datetime.fromisoformat(item["createdAt"].replace("Z", "+00:00")).timestamp() * 1000
+    return ("createdAfter" not in body or created > body["createdAfter"]) and (
+        "createdBefore" not in body or created < body["createdBefore"]
+    )
+
+
 def candidate_list(body: dict) -> dict:
-    page, more, cursor = _paginate(CANDIDATES, body)
+    items = [c for c in CANDIDATES if _created_in_range(c, body)]
+    page, more, cursor = _paginate(items, body)
     return _ok(page, moreDataAvailable=more, nextCursor=cursor)
 
 
@@ -73,17 +83,16 @@ def candidate_search(body: dict) -> dict:
     for c in CANDIDATES:
         email = (c.get("primaryEmailAddress") or {}).get("value", "").lower()
         name = c.get("name", "").lower()
-        if q_email and q_email in email:
+        if (not q_email or q_email in email) and (not q_name or q_name in name):
             hits.append(c)
-        elif q_name and q_name in name:
-            hits.append(c)
-    return _ok(hits)
+    return _ok(hits[: body.get("limit", 100)])
 
 
 def candidate_list_notes(body: dict) -> dict:
     cid = body.get("candidateId")
     notes = CANDIDATE_NOTES.get(cid, [])
-    return _ok(notes, moreDataAvailable=False)
+    rows, more, cursor = _paginate(notes, body)
+    return _ok(rows, moreDataAvailable=more, nextCursor=cursor)
 
 
 def _job_view(job: dict, body: dict) -> dict:
@@ -109,11 +118,11 @@ def job_info(body: dict) -> dict:
 def job_search(body: dict) -> dict:
     q = (body.get("title") or "").lower()
     hits = [j for j in JOBS if q in j["title"].lower()]
-    return _ok(hits)
+    return _ok(hits[: body.get("limit", 100)])
 
 
 def application_list(body: dict) -> dict:
-    items = list(APPLICATIONS)
+    items = [a for a in APPLICATIONS if _created_in_range(a, body)]
     if status := body.get("status"):
         items = [a for a in items if a["status"] == status]
     if job_id := body.get("jobId"):
@@ -125,7 +134,12 @@ def application_list(body: dict) -> dict:
 def application_info(body: dict) -> dict:
     aid = body.get("applicationId") or body.get("id")
     app = next((a for a in APPLICATIONS if a["id"] == aid), None)
-    return _ok(app) if app else _not_found()
+    return _ok({**app, "applicationHistory": HISTORIES[aid]}) if app else _not_found()
+
+
+def application_history(body: dict) -> dict:
+    rows, more, cursor = _paginate(HISTORIES[body["applicationId"]], body)
+    return _ok(rows, moreDataAvailable=more, nextCursor=cursor)
 
 
 def source_list(body: dict) -> dict:
@@ -160,6 +174,7 @@ ROUTES: dict[str, Callable[[dict], dict]] = {
     "/job.search": job_search,
     "/application.list": application_list,
     "/application.info": application_info,
+    "/application.listHistory": application_history,
     "/source.list": source_list,
     "/interviewStage.list": interview_stage_list,
     "/interviewPlan.list": interview_plan_list,
@@ -202,5 +217,5 @@ def install(ashby_client) -> None:
     """
     if ashby_client.api_key is None:
         ashby_client.api_key = "eval-dummy-key"
-        ashby_client.headers = {"Content-Type": "application/json"}
+
     ashby_client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

@@ -14,7 +14,4 @@ from dotenv import load_dotenv
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# `.env` at the repo root — gitignored, see `.env.example` for the template.
-# `override=True` so an empty `ANTHROPIC_API_KEY=""` in the parent shell
-# doesn't shadow the real key in `.env`.
-load_dotenv(_REPO_ROOT / ".env", override=True)
+load_dotenv(_REPO_ROOT / ".env", override=False)

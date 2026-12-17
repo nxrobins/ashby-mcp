@@ -14,6 +14,7 @@ structural_checks:
   must_exclude:
     - c_eng_01          # leakage from a different search would be a failure
 
+reference: "Design Lead c_design_02 was hired. c_design_03 declined an offer."
 judge:
   rubric: |
     - Does the narrative cover the full pipeline (hire + the candidates who dropped out)?

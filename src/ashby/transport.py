@@ -1,204 +1,171 @@
-"""Transport layer — stdio (for Claude Code) and HTTP+SSE (for Claude Cowork / Render)."""
+"""Local stdio and authenticated HTTP/SSE transports."""
 
 import hmac
 import ipaddress
+import json
 import logging
 import os
+import re
 from importlib.metadata import PackageNotFoundError, version
 
-import mcp.server.stdio
-from mcp.server import NotificationOptions, Server
-from mcp.server.models import InitializationOptions
+import uvicorn
+from mcp.server import Server
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
+from mcp.server.sse import SseServerTransport
+from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
 
 from . import policy
 
-logger = logging.getLogger("ashby.transport")
-
-_LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
-# Distribution name from pyproject.toml `[project] name`.
-_DIST_NAME = "mcp-ashby-connector"
 _DEV_VERSION = "0.0.0+dev"
 
 
 def server_version() -> str:
-    """The version advertised to MCP clients during `initialize`.
-
-    Read from the installed distribution's metadata so it tracks
-    `pyproject.toml` automatically. Falls back to a dev marker when the
-    package isn't installed (e.g. running straight from a checkout with
-    `src/` on PYTHONPATH).
-    """
     try:
-        return version(_DIST_NAME)
+        return version("mcp-ashby-connector")
     except PackageNotFoundError:
         return _DEV_VERSION
 
 
-def _init_options(server: Server) -> InitializationOptions:
-    return InitializationOptions(
-        server_name="ashby-mcp",
-        server_version=server_version(),
-        capabilities=server.get_capabilities(
-            notification_options=NotificationOptions(),
-            experimental_capabilities={},
-        ),
-    )
+def _init_options(server: Server):
+    options = server.create_initialization_options()
+    options.server_name, options.server_version = "ashby-mcp", server_version()
+    return options
 
 
 async def run_stdio(server: Server) -> None:
-    """Run the MCP server over stdio — for Claude Code and other local clients."""
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, _init_options(server))
-
-
-# ---------------------------------------------------------------------------
-# HTTP+SSE — auth
-# ---------------------------------------------------------------------------
+    async with stdio_server() as streams:
+        await server.run(*streams, _init_options(server))
 
 
 def is_loopback_host(host: str) -> bool:
-    """True only for binds that cannot be reached from another machine.
-
-    Anything that is not provably loopback (0.0.0.0, ::, a LAN address, a
-    hostname we can't resolve here) counts as public, so the caller fails
-    closed.
-    """
     host = host.strip().strip("[]").lower()
-    if host in _LOOPBACK_NAMES:
-        return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
 
 
+def _valid_token(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[!-~]{32,}", value) is not None
+
+
+def _users(token: str | None) -> dict[str, policy.Actor]:
+    credentials = {token: policy.SHARED} if token else {}
+    try:
+        users = json.loads(os.getenv("MCP_USERS", "{}"))
+        if not isinstance(users, dict):
+            raise ValueError
+        for name, settings in users.items():
+            role, secret = settings["role"], settings["token"]
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name)
+                or name in {"shared", "local"}
+                or role not in {"reporter", "recruiter", "admin"}
+                or not _valid_token(secret)
+                or secret in credentials
+            ):
+                raise ValueError
+            credentials[secret] = policy.Actor(name, role)
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit("Invalid MCP_USERS configuration") from None
+    return credentials
+
+
 def resolve_bearer_token(host: str) -> str | None:
-    """Return the bearer token the HTTP transport must enforce.
-
-    Fails closed: with no token configured the server only starts on a
-    loopback bind, or when MCP_ALLOW_INSECURE=1 says the operator really
-    wants an open server (local testing). Either way it then runs open and
-    returns None. Any other bind without a token raises SystemExit with a
-    clear message, so a deploy that forgot MCP_BEARER_TOKEN never comes up
-    on the public internet with a live Ashby key.
-
-    An empty or whitespace-only MCP_BEARER_TOKEN counts as unset.
-    """
-    token = (os.getenv("MCP_BEARER_TOKEN") or "").strip()
-    if token:
+    token = os.getenv("MCP_BEARER_TOKEN", "").strip() or None
+    if token and not _valid_token(token):
+        raise SystemExit(
+            "MCP_BEARER_TOKEN must be at least 32 printable ASCII characters without spaces"
+        )
+    if _users(token) or (is_loopback_host(host) and policy.env_flag("MCP_ALLOW_INSECURE")):
         return token
-    if is_loopback_host(host) or policy.env_flag("MCP_ALLOW_INSECURE"):
-        return None
-    raise SystemExit(
-        f"ashby-mcp: refusing to start the HTTP transport on {host!r} without MCP_BEARER_TOKEN. "
-        "Set MCP_BEARER_TOKEN to a long random secret (e.g. `openssl rand -hex 24`), "
-        "bind to 127.0.0.1 instead, or set MCP_ALLOW_INSECURE=1 to run without auth "
-        "for local testing."
-    )
+    raise SystemExit("Set MCP_BEARER_TOKEN or MCP_USERS. Only loopback tests may opt out.")
 
 
 def bearer_authorized(authorization: str | None, expected_token: str) -> bool:
-    """Constant-time check of an `Authorization: Bearer <token>` header value."""
-    if not authorization or not expected_token:
+    scheme, _, token = (authorization or "").strip().partition(" ")
+    if scheme.lower() != "bearer" or not expected_token:
         return False
-    scheme, _, credential = authorization.strip().partition(" ")
-    if scheme.lower() != "bearer":
-        return False
-    return hmac.compare_digest(credential.strip().encode("utf-8"), expected_token.encode("utf-8"))
+    return hmac.compare_digest(token.strip().encode(), expected_token.encode())
 
 
-# ---------------------------------------------------------------------------
-# HTTP+SSE — app
-# ---------------------------------------------------------------------------
+def _allowed(name, *extra):
+    values = [*os.getenv(name, "").split(","), *extra]
+    return [value.strip() for value in values if value.strip()]
 
 
 def build_http_app(server: Server, bearer_token: str | None):
-    """Build the Starlette app for the HTTP+SSE transport.
+    users = _users(bearer_token)
+    hosts = ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "[::1]", "[::1]:*"]
+    hosts += _allowed("MCP_ALLOWED_HOSTS", os.getenv("RENDER_EXTERNAL_HOSTNAME", ""))
+    security = TransportSecuritySettings(
+        allowed_hosts=hosts,
+        allowed_origins=_allowed("MCP_ALLOWED_ORIGINS"),
+    )
+    sse = SseServerTransport("/messages/", security_settings=security)
+    guard = TransportSecurityMiddleware(security)
 
-    `bearer_token` is the secret every `/sse` and `/messages/` request must
-    present; `None` means open mode, which only resolve_bearer_token() is
-    allowed to decide. `/healthz` is always unauthenticated and reports
-    whether auth is on. Split out of run_http() so tests can drive the app
-    with starlette's TestClient without binding a port.
-    """
-    from mcp.server.sse import SseServerTransport
-    from starlette.applications import Starlette
-    from starlette.datastructures import Headers
-    from starlette.requests import Request
-    from starlette.responses import JSONResponse, Response
-    from starlette.routing import Mount, Route
+    async def stream(scope, receive, send):
+        if error := await guard.validate_request(Request(scope, receive), is_post=False):
+            return await error(scope, receive, send)
+        async with sse.connect_sse(scope, receive, send) as streams:
+            await server.run(*streams, _init_options(server))
 
-    sse = SseServerTransport("/messages/")
-    auth_required = bearer_token is not None
+    class Authorized:
+        """Bind both sides of each SDK session to a principal without storing its secret."""
 
-    def _authorized(authorization: str | None) -> bool:
-        if not auth_required:
-            return True
-        return bearer_authorized(authorization, bearer_token)
+        def __init__(self, app):
+            self.app = app
 
-    def _unauthorized() -> Response:
-        return JSONResponse(
-            {"error": "unauthorized"},
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        async def __call__(self, scope, receive, send):
+            header = Headers(scope=scope).get("authorization")
+            actor = None if users else policy.SHARED
+            for token, identity in users.items():
+                if bearer_authorized(header, token):
+                    actor = identity
+            if actor is None:
+                error = JSONResponse({"error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"})
+                return await error(scope, receive, send)
+            principal = AccessToken(token="", client_id=actor.name, scopes=[])
+            scope["user"] = AuthenticatedUser(principal)
+            context = policy.session_actor.set(actor)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                policy.session_actor.reset(context)
 
-    async def handle_sse(request: Request) -> Response:
-        if not _authorized(request.headers.get("authorization")):
-            return _unauthorized()
-        # connect_sse owns the response lifecycle.
-        async with sse.connect_sse(request.scope, request.receive, request._send) as (
-            read_stream,
-            write_stream,
-        ):
-            await server.run(read_stream, write_stream, _init_options(server))
-        return Response()
+    async def healthz(request):
+        return JSONResponse({"ok": True, "auth_required": bool(users)})
 
-    async def handle_messages(scope, receive, send) -> None:
-        # Mount hands us raw ASGI rather than a Request.
-        if not _authorized(Headers(scope=scope).get("authorization")):
-            await _unauthorized()(scope, receive, send)
-            return
-        await sse.handle_post_message(scope, receive, send)
-
-    async def healthz(_request: Request) -> Response:
-        return JSONResponse({"ok": True, "auth_required": auth_required})
+    async def readyz(request):
+        ready = bool(os.getenv("ASHBY_API_KEY", "").strip())
+        return JSONResponse({"ready": ready}, 200 if ready else 503)
 
     return Starlette(
         routes=[
-            Route("/healthz", endpoint=healthz),
-            Route("/sse", endpoint=handle_sse),
-            Mount("/messages/", app=handle_messages),
+            Route("/healthz", healthz),
+            Route("/readyz", readyz),
+            Route("/sse", Authorized(stream), methods=["GET"]),
+            Mount("/messages/", app=Authorized(sse.handle_post_message)),
         ]
     )
 
 
 async def run_http(server: Server, host: str, port: int) -> None:
-    """Run the MCP server over HTTP+SSE — for Claude Cowork and other
-    remote clients.
-
-    Auth: every request to `/sse` and `/messages/` must carry
-    `Authorization: Bearer <MCP_BEARER_TOKEN>`. Without a token the server
-    refuses to start unless bound to loopback or MCP_ALLOW_INSECURE=1 is
-    set (see resolve_bearer_token). Tool exposure over HTTP is further
-    restricted by policy.py (uploads off unless ASHBY_UPLOAD_DIR, writes
-    off under ASHBY_READ_ONLY).
-    """
-    import uvicorn
-
-    bearer_token = resolve_bearer_token(host)
-    if bearer_token is None:
-        logger.warning(
-            "MCP_BEARER_TOKEN is not set — serving %s:%d WITHOUT authentication "
-            "(only acceptable for local testing)",
-            host,
-            port,
-        )
-    app = build_http_app(server, bearer_token)
-
-    # access_log=False: uvicorn's access lines would print every request
-    # target, and the MCP client's POSTs carry `?session_id=...`, which is
-    # enough to inject messages into a live session. Tool activity is
-    # still logged by the dispatcher.
-    config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False)
+    token = resolve_bearer_token(host)
+    if not os.getenv("ASHBY_API_KEY", "").strip():
+        raise SystemExit("ASHBY_API_KEY is required for HTTP")
+    if not _users(token):
+        logging.getLogger(__name__).warning("Serving local HTTP without authentication")
+    app = build_http_app(server, token)
+    config = uvicorn.Config(
+        app, host, port, limit_concurrency=64, access_log=False, log_level="info"
+    )
     await uvicorn.Server(config).serve()

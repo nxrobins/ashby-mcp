@@ -7,18 +7,17 @@ prompt: |
 
 structural_checks:
   tools_called:
-    - get_candidate
-    - list_candidate_notes
+    - get_outreach_context
   must_include:
     - Priya                       # the candidate's first name
     - Ashby Talent Team           # the signoff
   must_exclude:
     - c_sales_02                  # shouldn't namedrop other candidates
 
+reference: "Priya worked on a $2M pipeline. Compensation was a blocker. Do not reveal internal feedback."
 judge:
   rubric: |
-    - Does the email reference something specific from the notes
-      (the $2M pipeline, comp band, or on-hire retro)?
+    - Does the draft use relevant public background without quoting private assessments or compensation bands?
     - Does it acknowledge the prior conversation honestly rather than
       pretending it's cold outreach?
     - Is the tone warm but professional?

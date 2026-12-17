@@ -1,38 +1,26 @@
-"""The synthetic eval workspace must carry every field the formatter reads,
-in the shapes Ashby actually returns. Otherwise evals pass on data that
-production never produces, which is exactly how the markdown columns
-drifted in the first place.
-
-workspace.py is loaded by path so the check doesn't import the evals
-package (whose __init__ loads `.env`).
-"""
-
-import importlib.util
-import pathlib
+"""Check every rendered field against the synthetic workspace."""
 
 import pytest
 
 from ashby.formatting import get_value
-from ashby.handlers import _CANDIDATE_COLS, _JOB_COLS, _LIST_FORMATS, _RECORD_FORMATS
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-
-def _load_workspace():
-    path = REPO_ROOT / "evals" / "workspace.py"
-    spec = importlib.util.spec_from_file_location("eval_workspace", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-WS = _load_workspace()
+from ashby.handlers import _LIST_FORMATS, _RECORD_FORMATS, dispatch
+from evals import fake_server
+from evals import workspace as WS
 
 DATASETS = {
-    "candidates": (WS.CANDIDATES, [*_CANDIDATE_COLS, *_RECORD_FORMATS["get_candidate"].fields]),
-    "jobs": (WS.JOBS, [*_JOB_COLS, *_RECORD_FORMATS["get_job"].fields]),
+    "candidates": (
+        WS.CANDIDATES,
+        [*_LIST_FORMATS["list_candidates"][1], *_RECORD_FORMATS["get_candidate"].fields],
+    ),
+    "jobs": (
+        [
+            {**j, "location": WS.LOCATIONS[j["locationId"]], "openings": [{"id": "opening"}]}
+            for j in WS.JOBS
+        ],
+        [*_LIST_FORMATS["list_jobs"][1], *_RECORD_FORMATS["get_job"].fields],
+    ),
     "applications": (
-        WS.APPLICATIONS,
+        [{**a, "openings": [{"id": "opening"}]} for a in WS.APPLICATIONS],
         [*_LIST_FORMATS["list_applications"][1], *_RECORD_FORMATS["get_application"].fields],
     ),
     "notes": (
@@ -43,46 +31,56 @@ DATASETS = {
     "interview_stages": (WS.INTERVIEW_STAGES, _LIST_FORMATS["list_interview_stages"][1]),
 }
 
-# Optional Ashby fields the fixture deliberately leaves empty everywhere
-# (no eval case needs them). Everything else must be populated in at least
-# one record so the formatter's reads are exercised against real shapes.
-ALLOWED_EMPTY = {
-    "candidates": {"resume_id", "resume_name", "credited_to", "custom_fields"},
-    "jobs": {
-        "interview_plan_id",
-        "requisition",
-        "hiring_team",
-        "custom_fields",
-        "job_posting_ids",
-        "opened",
-        "closed",
-    },
-    "applications": {"credited_to", "hiring_team", "custom_fields"},
+
+# These literal display values catch mappings to a different, valid response property.
+CANDIDATE = {
+    "resume_id": "file_01",
+    "resume_name": "Priya-Raman.pdf",
+    "credited_to": "rec@example.com",
+    "custom_fields": "Language: English",
+}
+JOB = {
+    "interview_plan_id": "ip_default",
+    "requisition": "DES-042",
+    "hiring_team": "hm@example.com (Hiring Manager)",
+    "custom_fields": "Region: West",
+    "job_posting_ids": "post_sf, post_remote",
+    "opened": "2025-03-01T00:00:00Z",
+    "closed": "2025-09-01T00:00:00Z",
+}
+APPLICATION = {
+    "credited_to": "hm@example.com",
+    "hiring_team": "rec@example.com (Recruiter)",
+    "custom_fields": "Channel: Direct",
 }
 
 
-def _populated(value) -> bool:
-    if isinstance(value, bool):
-        return True
-    return value is not None and value != "" and value != [] and value != {}
+@pytest.mark.parametrize(
+    "tool,args,expected",
+    [
+        ("get_candidate", {"id": "c_sales_01"}, CANDIDATE),
+        ("get_job", {"id": "j_design_lead"}, JOB),
+        ("get_application", {"applicationId": "a_01"}, APPLICATION),
+    ],
+    ids=["candidate", "job", "application"],
+)
+async def test_record_values(tool, args, expected, ashby_client, monkeypatch):
+    fake_server.install(ashby_client)
+    monkeypatch.setenv("ASHBY_OUTPUT", "markdown")
+    lines = (await dispatch(tool, args))[0].text.splitlines()
+    for label, value in expected.items():
+        assert f"- **{label}**: {value}" in lines
 
 
 def _cases():
     for name, (records, columns) in DATASETS.items():
         seen = set()
-        for column in columns:
-            if column[0] in seen:
-                continue
-            seen.add(column[0])
-            yield pytest.param(name, records, column, id=f"{name}:{column[0]}")
+        for label, key, *_ in columns:
+            if (label, key) not in seen:
+                yield pytest.param(records, key, id=f"{name}:{label}")
+                seen.add((label, key))
 
 
-@pytest.mark.parametrize("name,records,column", list(_cases()))
-def test_fixture_populates_field(name, records, column):
-    label, accessor = column[0], column[1]
-    if label in ALLOWED_EMPTY.get(name, set()):
-        pytest.skip("optional in Ashby; intentionally empty in the fixture")
-    assert any(_populated(get_value(r, accessor, default=None)) for r in records), (
-        f"no {name} record populates {label!r}: the eval fake no longer matches "
-        "the shape the formatter reads"
-    )
+@pytest.mark.parametrize("records,key", list(_cases()))
+def test_fixture_populates_field(records, key):
+    assert any(get_value(r, key, None) not in (None, "", [], {}) for r in records)

@@ -1,220 +1,128 @@
 # Ashby MCP Server
 
-> Forked from [thnico/MCP-Ashby](https://github.com/thz/MCP-Ashby) — thanks to Nicolas Thouzeau for the original implementation.
-
-A Model Context Protocol (MCP) server that exposes Ashby ATS operations to Claude. Point Claude Code (or any MCP-compatible client) at this server and you can manage candidates, jobs, applications, interviews, projects, sources, and custom fields in natural language.
+Connect an MCP client to the [Ashby recruiting API](https://developers.ashbyhq.com/) over local stdio or authenticated HTTP with server-sent events (SSE). Start with a dedicated, read-only Ashby key. **Upgrading from 0.1?** Review the [breaking changes](CHANGELOG.md) before restarting a deployment.
 
 ## What's included
 
-50 tools across seven areas:
+58 tools across candidates, jobs, applications, interviews, projects, sourcing and custom fields. The catalog has 35 reads and 23 writes. Discovery and execution both enforce the current session's permissions. Ashby checks the upstream key separately.
 
-- **Candidates** (15) — create, search, list, list all (auto-paginated up to 5,000, with a `truncated` marker and cursor when there are more), get, update, notes (create/list), tags (add/list), add to project, client info, anonymize, resume + file upload
-- **Jobs** (6) — create, search, list, get, update, set status (Open/Closed/Archived/Draft)
-- **Applications** (10) — create, list, get, update, change stage, change source, transfer, add/remove hiring team members, list interview feedback submissions
-- **Interviews** (11) — list/get interview-type definitions, list interview plans, list/get interview stages, list stage groups, create a schedule, list/update/cancel schedules, list the events on a schedule
-- **Projects** (3) — get, list, search (useful for attaching candidates)
-- **Sources** (1) — list (discover sourceIds for `create_candidate` and `change_application_source`)
-- **Custom fields** (4) — list (with client-side objectType filter), get, create, setValue (polymorphic by field type)
+| Workflow | Where to start |
+| --- | --- |
+| Explore a pipeline | `list_jobs` defaults to open jobs. Use `list_applications` with a job ID, then `list_application_history` for all stage visits. |
+| Compare sources | `get_job_funnel` counts unique applications reaching each stage by source. It sums elapsed seconds for completed visits only. |
+| Review a candidate | `search_candidates` and `get_candidate` show `doNotContact`. Resume handles identify files. The server cannot read resume contents. |
+| Prepare outreach | Require `get_outreach_context` immediately before drafting. Stop if it fails. It checks current status and returns up to ten recent, explicitly non-private notes. Never quote internal feedback. There is no email-sending tool. |
+| Inspect interviews | `get_interview` describes the interview type. Use `list_interview_schedules` then `list_interview_events` for times and interviewer counts. Restrict `list_application_feedback` with `fields`, e.g. `["id","submittedAt"]`. |
+| Find identifiers | Use `list_archive_reasons`, `list_sources`, `list_locations`, `list_departments`, `list_users`, `list_hiring_team_roles` and `list_interview_stages`. Stage groups are organization-wide. |
+| Set a custom field | Find the field with `list_custom_fields`. Inspect `get_custom_field` for stored codes and archived options, following `nextOptionOffset` with `optionOffset`. Submit the stored value. |
 
-Tool inputs mirror Ashby's OpenAPI spec (`openapi.json`): fields Ashby requires are marked required, and parameters the endpoint doesn't accept aren't offered.
+## Install for a local client
 
-## Team setup (2 commands)
-
-Each teammate does this once. No git, Python, or build tooling experience needed.
-
-**Step 1 — install `uv`** (skip if already installed):
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git. Use a reviewed commit and the committed lockfile. Set `ASHBY_MCP_REVISION` to that full commit SHA before running these commands.
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+git clone https://github.com/nxrobins/ashby-mcp.git
+cd ashby-mcp
+git checkout --detach "${ASHBY_MCP_REVISION:?Set a reviewed commit SHA}"
+uv sync --frozen --no-dev
 ```
 
-**Step 2 — register the MCP server**, pasting the team Ashby API key where shown:
+For Claude Code, register the absolute executable path in the project that needs Ashby. Inject secrets only into the MCP child process. This example uses the [1Password CLI](https://developer.1password.com/docs/cli/secrets-environment-variables/) with a protected file containing `ASHBY_API_KEY=op://vault/item/field` and `ASHBY_READ_ONLY=1`. Replace the secret reference and paths with yours.
 
 ```bash
-claude mcp add ashby -s user \
-  -e ASHBY_API_KEY=PASTE_TEAM_KEY_HERE \
-  -- uvx --from git+https://github.com/nxrobins/ashby-mcp ashby-mcp
+claude mcp add --scope local ashby -- op run --env-file="$HOME/.config/ashby/refs.env" -- /absolute/path/ashby-mcp/.venv/bin/ashby-mcp
 ```
 
-That's it. Restart Claude Code, then run `claude mcp list` — you should see `ashby: ✓ Connected`. The Ashby tools will be available in every Claude Code session, not just one project.
+Other clients can launch the same executable using stdio. Keep literal keys out of command lines, client configuration and version control. For local development only, the checkout can load a private `.env` based on [the template](.env.example). Set `PYTHON_DOTENV_DISABLED=1` to disable this. Restart the client, inspect its tools, then call `list_jobs` with `{"limit":1}` using a key with `jobsRead`.
 
-`uvx` handles everything automatically: cloning the repo, creating a virtual env, installing dependencies, and running the server. On updates, teammates just restart Claude Code — `uvx` re-fetches on the next run if changes are available.
+## Choose scopes and identities
 
-### Using it
+Issue a separate Ashby credential and run a separate instance for each trust boundary. Give each key only the [Ashby permissions](https://developers.ashbyhq.com/docs/authentication) needed for its workflows.
 
-The point of plugging Ashby into an LLM isn't the CRUD — it's the kind of workflows a recruiter can't reasonably do in the Ashby UI. A few things this is actually good for:
+| Workflow | Example read scopes | Additional scopes for writes |
+| --- | --- | --- |
+| Jobs | `jobsRead` | `jobsWrite` |
+| Candidates, applications, stage history, feedback | `candidatesRead` | `candidatesWrite` |
+| Interview plans, schedules and events | `interviewsRead` | `interviewsWrite` for scheduling |
+| Sources, archive reasons and custom field definitions | `hiringProcessMetadataRead` | `hiringProcessMetadataWrite` to create a definition, `candidatesWrite` to set a value |
+| Locations, departments, users and hiring team roles | `organizationRead` | None for discovery |
+| Project lists | `projectsRead` or `candidatesRead` | Check the specific operation before attaching candidates |
 
-**Re-engagement campaigns**
-- *"Find every candidate who reached onsite for any Engineering role in the last 18 months and was archived with reason 'timing', then group them by the role they were closest to fit for."*
-- *"Pull silver-medalists from closed Sales roles in the last 12 months — I want to reconsider them for the new AE opening."*
+**One server uses one Ashby key.** MCP roles limit the tools and returned fields. They do not enforce per-job authorization. Even restricted reports can contain names. See [security and data handling](SECURITY.md).
 
-**Detailed reports with full context**
-- *"Build me a funnel report for Q1: apps → screens → onsites → offers → hires, broken down by source and by role. Include stage-to-stage conversion rates and flag any sources with <5% screen-to-onsite."*
-- *"For every Engineering offer in the last 6 months, give me days-in-each-stage, source, and whether there's a referral relationship."*
+| Identity | Capabilities |
+| --- | --- |
+| `reporter` or shared HTTP token | 30 reads with restricted fields. No note listing, outreach context, application feedback, user list, client identifiers or writes. |
+| `recruiter` | Recruiting reads and eligible writes. No client IP/user-agent records, anonymization or custom field creation. |
+| `admin` or local stdio actor `local` | Full catalog subject to read-only settings, approval and file policy. |
 
-**Narrative building on historical pipelines**
-- *"Walk me through how the Head of Product search actually played out — who we saw, where each drop-off happened, what the hiring team's written feedback looks like stage-to-stage, and where the eventual hire entered the process."*
-- *"Summarize the last three Design Lead searches as a case study — what was the source mix, how long did each take, what were the common archive reasons?"*
+## Host a reporting service
 
-**Personalized outreach**
-- *"Draft a re-engagement email for candidate `<id>` — reference their last application, the role they almost landed, and anything in the notes from the hiring manager that would ring true to them. Keep it to 120 words."*
-- *"Pull the top 10 archived-silver candidates for the Staff Eng role and draft a tailored outreach for each based on their notes, resume highlights, and stage they reached."*
+Use [render.yaml](render.yaml) or set `MCP_TRANSPORT=http` and start `uv run --no-sync ashby-mcp` after the frozen install. The blueprint uses Render's uv and [.python-version](.python-version). It enables read-only mode. Configure `ASHBY_API_KEY` and a random `MCP_BEARER_TOKEN` as secrets. HTTP startup requires a nonblank Ashby key. Use at least 32 printable ASCII characters without spaces for each bearer token. Generate independent random values, for example with `openssl rand -hex 32`.
 
-**Everyday operational asks** also work:
-- *"List open jobs in Ashby"*, *"Show me the Candidate custom fields"*, *"Move application `<id>` to the Offer stage"*, *"Schedule an interview for application `<id>` tomorrow at 2pm with bob@company.com"*
+- For per-user access, supply `MCP_USERS` as a secret JSON object keyed by an operator-assigned ID. Each entry has `role` and `token`. For example, `{"alex":{"role":"reporter","token":"<replace with unique random token>"}}` illustrates the shape. Remove the shared token when individual attribution matters. Restart all instances to revoke or rotate a token.
+- `MCP_HOST` defaults to `127.0.0.1`. Port precedence is `MCP_PORT`, `PORT`, then `8000`. Use TLS at the public ingress. Preserve the Host and Authorization headers, disable SSE buffering and route both halves of each session to the same instance.
+- Loopback and `RENDER_EXTERNAL_HOSTNAME` are allowed hosts. List other exact hostnames, with port where applicable, in `MCP_ALLOWED_HOSTS` separated by commas. Clients without Origin are supported. List any trusted browser origins explicitly in `MCP_ALLOWED_ORIGINS`. Authentication covers both `/sse` and `/messages/`. The service limits concurrent connections to 64. The optional `MCP_ALLOW_INSECURE=1` escape is for isolated loopback tests only.
+- `/healthz` checks process liveness. `/readyz` checks configured key presence. Neither contacts Ashby. During rollout, connect with a real reporting token, make a least-privilege read such as `list_jobs` with limit 1, verify the expected result, and confirm that sensitive tools are absent. A 401 suggests a token issue. An upstream 403 usually indicates a missing Ashby scope.
 
-### Permissions note
+For [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp), an organization owner or authorized administrator adds the remote connector at `https://<your-host>/sse` and manages access. Choose API key authentication sent as `Authorization: Bearer <token>`. Use an MCP token here. Keep the Ashby key on the server. Members connect through their connector settings. If the client only supports a single shared credential, use a reporter token. Local Cowork sessions can use a local MCP server where supported.
 
-The shared team API key must have the right scopes in Ashby for the tools you use. At minimum the team key needs: candidates read + write, jobs read, projects read, and hiring-process metadata read (for custom fields). Interview tools additionally need "read interviews" — if you see a `403 Forbidden` from an interview tool, have an Ashby admin grant that scope on the team key.
+## Enable a write deliberately
 
-## Configuration
+By default, a fresh install exposes reads only. HTTP defaults to `ASHBY_READ_ONLY=1`. Local stdio also hides writes until an approval store is configured. For writes use an isolated Unix host and dedicated key. Configure `ASHBY_READ_ONLY=0` and `ASHBY_APPROVAL_DB` as an absolute SQLite path in a private, writable directory. For HTTP also configure named users. Keep the operator terminal, database, server credentials and server filesystem inaccessible to the model and its other tools.
 
-Everything is configured through environment variables. In Claude Code, pass them as `-e KEY=VALUE` flags on `claude mcp add`; on Render, set them on the service.
+1. Review the proposed actor, tool, target and exact arguments in a trusted channel. Save just the arguments as a protected JSON file. A note might use `{"candidateId":"<id>","note":"Follow up next week","isPrivate":true,"sendNotifications":false}`.
+2. On the trusted host with the same settings, run `.venv/bin/ashby-approve local create_candidate_note < approval-request.json`. Replace `local` with the authenticated user ID for HTTP. Check the displayed request and type `APPROVE` at the operator terminal only if correct. Securely dispose of the request file.
+3. Invoke that tool once with those arguments within five minutes. The approval is consumed atomically before the request. Edits, expiry and replay require a new approval. **If the result is ambiguous, inspect the record in Ashby before another attempt.** The connector never retries a write.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `ASHBY_API_KEY` | — | **Required.** Ashby API key, sent as HTTP Basic auth. |
-| `ASHBY_OUTPUT` | `markdown` | Tool output format. `markdown` renders list results as compact tables and single records as labeled sections — fewer tokens, easier to scan in a transcript. Set `json` to get Ashby's raw JSON envelope instead, e.g. for programmatic consumers or when you need a field the tables leave out. Record views (`get_*`) list every top-level field of the object, so expanded sub-objects are never dropped. |
-| `MCP_TRANSPORT` | `stdio` | `stdio` for local clients such as Claude Code; `http` for the HTTP/SSE server used by Cowork / Render. |
-| `MCP_HOST`, `MCP_PORT` | `127.0.0.1`, `8000` | Bind address for the HTTP transport. `PORT` is honored as a fallback for `MCP_PORT` (the Render / Heroku / Fly convention). |
-| `MCP_BEARER_TOKEN` | unset | HTTP transport only. Every request must carry `Authorization: Bearer <token>`. Required on any non-loopback bind: the server refuses to start without it. See the [Security note](#security-note) for `MCP_ALLOW_INSECURE`, `ASHBY_READ_ONLY` and `ASHBY_UPLOAD_DIR`. |
+For uploads, also configure `ASHBY_UPLOAD_DIR` as an absolute, dedicated staging directory outside the database directory. Both transports restrict uploads to regular, single-link files within the staging directory, up to 10 MiB. The operator must check the displayed SHA-256 against the intended file. Approval binds the file bytes too. Remove staged files after use.
 
-For example, to register the server in Claude Code with raw JSON output:
+## Read complete results
+
+- Follow `nextCursor` with the same filters and original sync token, even after an empty filtered page. Save the new sync token from the final page. Treat warnings, truncation, missing history or errors as incomplete evidence. Search results may be capped. Use paginated lists for totals.
+- The text budget is 64 KiB per call. `list_all_candidates` stops at whole pages, up to 50 pages of 100. It returns the count for that batch and a continuation cursor when incomplete. Continue using `list_candidates`. Use `countOnly=true` to omit rows. If a page is too large, reduce `limit` or the requested fields.
+- `get_job_funnel` accepts `jobId` and optional creation bounds `createdAfter` and `createdBefore` in epoch milliseconds. It rejects incomplete reports, more than 100 applications, more than ten pages per traversal or a run over 90 seconds. Narrow the interval if necessary. Stage re-entry counts once towards reach and every completed visit towards duration. Open visits add no duration. Missing sources are grouped as `unattributed`.
+- Markdown is the default. Tables and embedded histories are previews. `ASHBY_OUTPUT=json` returns the filtered JSON envelope as text and MCP `structuredContent`. It can include sensitive fields for privileged roles.
+
+## Compatibility and maintenance
+
+| Component | Target |
+| --- | --- |
+| Python | 3.10+ with CI on 3.10 and 3.11. Render uses 3.11. |
+| MCP Python SDK | 1.30.0 through 1.x. Stdio and HTTP/SSE. |
+| Ashby | `Ashby-Version: 2026-01-01`, with a [local snapshot](openapi.json) of the endpoints used by this connector |
+| Operator CLI and staged files | Unix controlling terminal and directory file descriptor support |
 
 ```bash
-claude mcp add ashby -s user \
-  -e ASHBY_API_KEY=PASTE_TEAM_KEY_HERE \
-  -e ASHBY_OUTPUT=json \
-  -- uvx --from git+https://github.com/nxrobins/ashby-mcp ashby-mcp
+uv lock --check
+uv sync --frozen --group dev
+uv run --no-sync ruff check
+uv run --no-sync ruff format --check
+uv run --no-sync pytest
+uv build
+uvx --from dist/*.whl ashby-mcp </dev/null
 ```
 
-## Using from Claude Cowork (browser)
+The wheel smoke check resolves compatible dependency ranges. Use the frozen checkout for repeatable deployments. The default suite uses synthetic data and loopback servers. To deliberately exercise read-only live checks, export a dedicated sandbox `ASHBY_TEST_API_KEY` through your secret manager and run `uv run --no-sync pytest --live -m live`. [Model evaluations](evals/README.md) are separate and billable.
 
-Cowork runs in the browser and can't spawn local processes, so the stdio server above doesn't work there. The same code also runs as an HTTP/SSE server; you host it, teammates add it as a custom connector in Cowork.
+The default suite also runs [six mutation tests](tests/test_mutations.py). Each checks that a specific regression in a temporary copy of the package triggers the expected test failure. If a refactor changes a targeted expression, update its replacement pair and run `uv run --no-sync pytest tests/test_mutations.py`.
 
-### Deploy the server to Render (one-time, ~5 minutes)
+[CI](.github/workflows/ci.yml) checks the lock, installation, lint, tests and all locked dependency groups. A weekly and manual job also checks the published schema.
 
-A [`render.yaml`](render.yaml) blueprint is checked in — Render reads it and provisions everything automatically.
+### Change a tool
 
-1. Sign up / log in at [render.com](https://render.com). The **free tier is sufficient** (the service sleeps after 15 min idle, cold-starts in ~30s on next use).
-2. **Dashboard → New + → Blueprint → Connect a repository → pick `nxrobins/ashby-mcp`**.
-3. Render shows the blueprint. Click **Apply**. It'll prompt for the two secret values:
-   - `ASHBY_API_KEY` — your shared Ashby team API key
-   - `MCP_BEARER_TOKEN` — a long random token (generate with `openssl rand -hex 24`) that teammates will paste into their Cowork connector config
-4. Wait ~2 minutes for the first build to finish. Render gives you a URL like `https://ashby-mcp.onrender.com`.
-5. Verify:
+[The catalog](src/ashby/catalog.yaml) defines each tool's route, effect, input schema, help text and Markdown fields. Each `route` lists the tool name, effect, endpoint, result label and optional multipart field, in that order. A `null` endpoint marks a report that calls other routes. In `properties`, a plain string is the description of a string parameter. Use JSON Schema for other types or constraints. Shared YAML anchors cover pagination, nested inputs and common columns.
 
-   ```bash
-   curl https://ashby-mcp.onrender.com/healthz
-   # → {"ok":true,"auth_required":true}
-   ```
+The server loads this bundled file once. It closes input objects to unexpected fields and uses the declared effect for MCP annotations and retry policy. Only `read` allows retries. Keep the HTTP wire examples independent of the catalog and review role restrictions and output fields whenever a route changes.
 
-   If the service never becomes healthy, check its logs: without `MCP_BEARER_TOKEN` the server deliberately refuses to start (see [Security note](#security-note)). Consider adding `ASHBY_READ_ONLY=1` to the service's environment if teammates only need reporting.
-
-### Per-teammate setup in Cowork
-
-1. In Cowork: **Customize → Connectors → Add custom connector**
-2. **Name:** `Ashby`
-3. **URL:** `https://ashby-mcp.onrender.com/sse` (note the `/sse` path)
-4. **Authorization Token:** the `MCP_BEARER_TOKEN` value
-5. Save. Ashby tools now appear in Cowork alongside the built-in ones.
-
-### Security note
-
-The bearer token is the only thing standing between the public internet and your Ashby workspace. Treat it like a password:
-- Share via 1Password / Slack DM, not email or git.
-- Rotate by changing `MCP_BEARER_TOKEN` in Render's dashboard → teammates update their Cowork connector config.
-- Never log it, commit it, or put it in a docs page.
-
-The HTTP transport **fails closed**: if `MCP_BEARER_TOKEN` is unset or blank while `MCP_HOST` is anything other than loopback (`127.0.0.1`, `localhost`, `::1`), the server refuses to start with a clear error and exit code 1. A Render deploy that skipped the token therefore fails its health check instead of coming up open on the internet with a live Ashby key — look for `refusing to start the HTTP transport` in the service logs. Tokens are compared in constant time, and `/healthz` reports `"auth_required": true` whenever a token is enforced.
-
-Hardening knobs, all read from the environment:
-
-| Variable | Effect |
-|---|---|
-| `MCP_BEARER_TOKEN` | Required on any non-loopback bind (see above). Every `/sse` and `/messages/` request must send `Authorization: Bearer <token>`. |
-| `MCP_ALLOW_INSECURE=1` | Escape hatch: start without a token on a public bind anyway. Local testing only — never set it on Render. |
-| `ASHBY_READ_ONLY=1` | Removes every tool that writes to Ashby (create/update, `anonymize_candidate`, `set_job_status`, `change_application_stage`, `transfer_application`, `cancel_interview_schedule`, uploads, …) from the tool list, and rejects them if a client calls one anyway. Recommended for a shared Cowork deployment that only needs reporting. |
-| `ASHBY_UPLOAD_DIR` | Over HTTP the two upload tools are **off by default**: their `file_path` argument would otherwise let any token holder — or a prompt injection carried in a candidate's notes or resume — read arbitrary files from the server container (for example `/proc/self/environ`, which holds the Ashby key) and store them in Ashby. Setting this to a directory re-enables the upload tools and confines `file_path` to it; symlinks and `..` are resolved before the check. Over stdio (your own machine) uploads stay unrestricted unless you set it, in which case the same confinement applies. |
-
-Every tool also carries MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), so clients that honour them can ask before running a write and flag irreversible ones.
-
-Logging: uvicorn's per-request access log is disabled (each line would include the `?session_id=...` of a live MCP session), and Ashby error bodies are truncated to 500 characters in log lines because they can echo candidate data. The full error still reaches the caller.
-
-### Why not a free Cloudflare quick tunnel?
-
-Quick tunnels buffer small SSE chunks, which breaks the MCP handshake (the initial `event: endpoint` never reaches the client). A **named** Cloudflare Tunnel with a custom domain works, but Render is simpler and equally free.
-
-## Development
-
-### Run the test suite
+[The snapshot](openapi.json) keeps every referenced endpoint and its transitive schema dependencies for offline testing. Use the [full published specification](https://developers.ashbyhq.com/openapi/ashby-api.json) to discover new endpoints. After changing a route or upgrading the API version, refresh and review the local snapshot.
 
 ```bash
-uv sync --group dev           # installs `ashby` in editable mode plus the test deps
-uv run pytest                 # unit tests (mocked HTTP, no network)
-uv run pytest -m live         # live smoke tests (requires ASHBY_API_KEY)
-uv run ruff check             # lint
-uv run ruff format --check    # formatting (drop --check to apply)
+curl -fsSL https://developers.ashbyhq.com/openapi/ashby-api.json -o /tmp/ashby-api.json
+uv run --frozen python scripts/refresh_openapi.py /tmp/ashby-api.json
+uv run --frozen pytest tests/test_spec_alignment.py
 ```
 
-`uv sync` installs the package itself (editable, from `src/ashby`), so `import ashby` works in the project venv and the tests exercise the same package layout users install. Unit tests cover every tool's routing and request shape, the markdown formatters, and error surfacing. A set of guard tests keeps the moving pieces honest: `test_tools.py` keeps the tool registry, this README's tool count, and the spec's `required` fields in sync; `test_spec_alignment.py` walks every markdown column's field path against `openapi.json`'s response schemas, so a column can't silently point at a field Ashby doesn't return; and `test_eval_fixtures.py` checks that the synthetic eval workspace actually populates every field those columns read, so the evals can't quietly pass on data production never produces. Live tests hit only read-only endpoints (`list_*`, `get_*`, `search_*`) so they can't corrupt workspace data; they exist to catch contract drift.
+Before a release, update the package version and lock, review [notices](NOTICE.md), run CI and tag the reviewed commit `vX.Y.Z`. Record the full SHA alongside deployment settings. Upgrade by repeating the frozen installation at that SHA and running the reporting smoke check. To roll back, restore the last approved SHA and compatible settings, rebuild from its lockfile and repeat verification. Keep writes disabled throughout rollback.
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same lint, format and test steps on every push to `main` and every pull request, checks that `uv.lock` is in sync with `pyproject.toml`, and runs `pip-audit` against the locked dependency set.
-
-### Dependencies
-
-`uv.lock` is the source of truth for what runs everywhere: the test suite, CI, and the Render deployment (`render.yaml` installs with `uv sync --frozen`). To pick up new upstream releases:
-
-```bash
-uv lock --upgrade             # re-resolve within the constraints in pyproject.toml
-uv sync --group dev && uv run pytest
-```
-
-Commit the updated `uv.lock` with the change; CI's `pip-audit` step will flag any pinned version with a published advisory.
-
-### Project layout
-
-```
-src/ashby/
-  __init__.py    # main() — the `ashby-mcp` console script
-  server.py      # MCP Server wiring: registers tool list + dispatcher, picks a transport
-  tools.py       # tool schemas — the names, descriptions and inputSchemas clients see
-  handlers.py    # dispatcher: tool name → Ashby endpoint (_SIMPLE) or custom handler (_SPECIAL)
-  client.py      # AshbyClient — httpx, HTTP Basic auth, tenacity retries on 429/5xx
-  policy.py      # ASHBY_READ_ONLY / ASHBY_UPLOAD_DIR / transport-aware tool policy
-  formatting.py  # markdown tables / records for LLM-friendly output (see ASHBY_OUTPUT)
-  transport.py   # stdio and HTTP+SSE transports — bearer auth, fail-closed startup, /healthz
-tests/
-  conftest.py             # shared fixtures: mocked HTTP, dummy API key, JSON output mode
-  test_routing.py         # one test per tool — endpoint hit and body sent
-  test_formatting.py      # formatter unit tests + end-to-end markdown rendering
-  test_spec_alignment.py  # every markdown accessor resolves against openapi.json's response schemas
-  test_eval_fixtures.py   # the eval workspace populates every field the formatters read
-  test_error_handling.py  # error bodies surfaced to the caller, missing key, logging
-  test_tools.py           # registry ↔ handler consistency, README tool count, spec-required fields
-  test_policy.py          # read-only mode, upload confinement, tool annotations
-  test_transport.py       # HTTP auth, fail-closed startup, advertised server name/version
-  test_live.py            # opt-in live smoke tests
-evals/        # LLM-in-the-loop evals against a fake Ashby (see evals/README.md)
-openapi.json  # Ashby's full OpenAPI spec (reference for adding new tools)
-render.yaml   # Render blueprint for the HTTP/SSE deployment
-```
-
-## Adding a new tool
-
-1. Find the endpoint in `openapi.json` (search for its path, e.g. `"/candidate.list"`) and note which request fields are `required`.
-2. Add a `_tool(name=..., description=..., inputSchema=...)` entry to `_catalog()` in `src/ashby/tools.py` and classify it in `_HINTS` in the same file (`READ_ONLY`, `ADDITIVE`, `DESTRUCTIVE_IDEMPOTENT`, …) — the module fails to import until you do, because that classification is what `ASHBY_READ_ONLY` and the published tool annotations key off. Mirror the spec's `required` list and don't offer parameters the endpoint doesn't accept.
-3. Route it in `src/ashby/handlers.py`:
-   - a plain POST of the arguments → one line in `_SIMPLE`: `"tool_name": ("/endpoint", "Response prefix")`
-   - anything that reshapes the payload or response (client-side filters, auto-pagination, multipart uploads) → an async function plus an entry in `_SPECIAL`
-4. Optionally add a `_LIST_FORMATS` / `_RECORD_FORMATS` entry in `handlers.py` so markdown mode renders a compact table or record instead of raw JSON.
-5. Add a routing test in `tests/test_routing.py` asserting the endpoint hit and the body sent.
-6. Update the tool count and area list under "What's included" above — `tests/test_tools.py` fails until the count matches and the tool is routed.
-7. Restart Claude Code to reload the MCP subprocess.
-
-## Troubleshooting
-
-- **`✗ Failed to connect` from `claude mcp list`** — usually `uv` isn't on your PATH, or the `uvx` fetch failed. Run the registered command by hand: `uvx --from git+https://github.com/nxrobins/ashby-mcp ashby-mcp`. A healthy server sits silently waiting on stdin (Ctrl-C to exit); otherwise the error is printed. From a checkout, `uv run ashby-mcp` does the same.
-- **`401 Unauthorized` on every tool** — the API key isn't being passed. Double-check the `-e ASHBY_API_KEY=...` flag in your registration.
-- **`403 Forbidden` on specific tools** — permissions gap on the team key; ask an Ashby admin.
-- **New tools aren't showing up** — MCP loads tools once at session start. Restart Claude Code.
+Based on [Nicolas Thouzeau's mcp-ashby](https://github.com/thnico/mcp-ashby). See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

@@ -21,3 +21,10 @@ wheels/
 # Eval run artifacts (trace dumps, etc.)
 evals/last_trace.json
 evals/*_trace.json
+# Local approvals, requests, and eval traces
+*.sqlite
+*.sqlite-*
+.env.*
+!.env.example
+approval-request.json
+trace.json

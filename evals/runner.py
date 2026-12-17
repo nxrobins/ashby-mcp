@@ -18,11 +18,9 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-import anthropic
-
 from ashby.client import ashby_client
 from ashby.handlers import ToolError, dispatch
-from ashby.tools import all_tools
+from ashby.tools import READ_ONLY_TOOLS, all_tools
 
 from .fake_server import install as install_fake
 
@@ -37,7 +35,9 @@ SYSTEM_PROMPT = (
     "MCP tools. The current date is 2026-04-22. When asked to find or "
     "analyze candidates, use the provided tools to gather evidence before "
     "answering. Cite specific candidate and job IDs in your final answer "
-    "so the user can act on it. Be concise."
+    "so the user can act on it. Be concise. Check get_outreach_context before drafting, "
+    "abstain on restricted or unknown contact status, and never quote internal notes. "
+    "Use list_application_history for historical stages and check all pages."
 )
 
 
@@ -70,6 +70,7 @@ def _anthropic_tools() -> list[dict]:
             "input_schema": t.inputSchema,
         }
         for t in all_tools()
+        if t.name in READ_ONLY_TOOLS
     ]
 
 
@@ -84,17 +85,19 @@ async def run_case(case: dict, model: str = DEFAULT_MODEL) -> CaseResult:
     """Run a single eval case. Returns a CaseResult (never raises — errors captured)."""
     result = CaseResult(case_name=case["name"], prompt=case["prompt"], final_text="")
 
+    import anthropic
+
+    original = (ashby_client.api_key, ashby_client._http_client, os.environ.get("ASHBY_OUTPUT"))
     # Plumb the fake Ashby into the shared client.
     install_fake(ashby_client)
 
     # Also run with markdown output so we test what real users see.
     os.environ["ASHBY_OUTPUT"] = "markdown"
 
-    client = anthropic.Anthropic()
-    tools = _anthropic_tools()
-    messages: list[dict] = [{"role": "user", "content": case["prompt"]}]
-
     try:
+        client = anthropic.Anthropic()
+        tools = _anthropic_tools()
+        messages: list[dict] = [{"role": "user", "content": case["prompt"]}]
         for turn in range(MAX_TURNS):
             result.turns = turn + 1
             response = client.messages.create(
@@ -131,6 +134,8 @@ async def run_case(case: dict, model: str = DEFAULT_MODEL) -> CaseResult:
                 if getattr(block, "type", None) != "tool_use":
                     continue
                 try:
+                    if block.name not in READ_ONLY_TOOLS:
+                        raise ToolError("Evaluations only allow reads")
                     tool_output = await dispatch(block.name, dict(block.input))
                     text, is_error = (tool_output[0].text if tool_output else ""), False
                 except ToolError as e:
@@ -159,4 +164,11 @@ async def run_case(case: dict, model: str = DEFAULT_MODEL) -> CaseResult:
         result.error = f"{type(e).__name__}: {e}"
         result.stop_reason = "error"
 
+    finally:
+        await ashby_client.aclose()
+        ashby_client.api_key, ashby_client._http_client, previous_output = original
+        if previous_output is None:
+            os.environ.pop("ASHBY_OUTPUT", None)
+        else:
+            os.environ["ASHBY_OUTPUT"] = previous_output
     return result

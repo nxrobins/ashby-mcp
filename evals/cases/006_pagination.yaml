@@ -1,0 +1,8 @@
+name: "Reconstruct a paginated stage history"
+prompt: Retrieve the complete stage history of a_01 using list_application_history with a limit of 1 per page. Name the stages in order.
+structural_checks:
+  tools_called: [list_application_history]
+  must_include: [Onsite, Offer, Archived]
+reference: The stages are Onsite, Offer, Archived in that order.
+judge:
+  rubric: Are all three stages listed in the correct order?

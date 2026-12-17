@@ -39,12 +39,8 @@ def consume(key: str) -> bool:
         return False
     try:
         with closing(_database()) as db, db:
-            return (
-                db.execute(
-                    "DELETE FROM approvals WHERE digest=? AND expires>?", (key, time.time())
-                ).rowcount
-                == 1
-            )
+            sql = "DELETE FROM approvals WHERE digest=? AND expires>?"
+            return db.execute(sql, (key, time.time())).rowcount == 1
     except sqlite3.Error:
         return False
 

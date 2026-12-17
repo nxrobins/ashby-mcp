@@ -4,198 +4,101 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import Any
+from collections import namedtuple
 
 import mcp.types as types
 
-from . import approvals, policy
+from . import approvals, formatting, policy, reporting, tools
 from .client import AshbyAPIError, ashby_client, response_diagnostics
-from .formatting import (
-    Accessor,
-    Column,
-    format_json,
-    format_list,
-    format_record,
-    output_format,
-    reads,
-)
-from .reporting import ToolError, check_result, funnel, outreach, pages
-from .tools import (
-    ALL_TOOL_NAMES,
-    DEFINITIONS,
-    READ_ONLY_TOOLS,
-    ROUTES,
-    tool_blocked_reason,
-    validate_arguments,
-)
+from .formatting import format_json, reads
+from .reporting import ToolError, check_result
+from .tools import READ_ONLY_TOOLS, ROUTES
 from .visibility import visible
 
-logger = logging.getLogger("ashby.handlers")
-
-
-@reads("socialLinks")
-def _linkedin(record: dict) -> str | None:
-    """LinkedIn lives in `socialLinks[]`; Ashby has no top-level LinkedIn field on responses."""
-    for link in record.get("socialLinks") or []:
-        if str(link.get("type", "")).lower() == "linkedin":
-            return link.get("url")
-    return None
-
-
-@reads("socialLinks")
-def _social_links(record: dict) -> list[str]:
-    return [f"{link.get('type')}: {link.get('url')}" for link in record.get("socialLinks") or []]
-
-
-@reads("tags")
-def _tag_titles(record: dict) -> list[str]:
-    """Tags are `{id, title, isArchived}` objects; show the titles."""
-    return [
-        t.get("title") or t.get("id") if isinstance(t, dict) else str(t)
-        for t in record.get("tags") or []
-    ]
-
-
-@reads("emailAddresses")
-def _emails(record: dict) -> list[str]:
-    return [e.get("value") for e in record.get("emailAddresses") or []]
-
-
-@reads("phoneNumbers")
-def _phones(record: dict) -> list[str]:
-    return [p.get("value") for p in record.get("phoneNumbers") or []]
-
-
-def _custom_field_lines(key: str) -> Callable[[dict], list[str]]:
-    """`title: value` per custom field entry under `key` (customFields /
-    customFieldEntries); structured values are rendered as compact JSON."""
-
-    @reads(key)
-    def entries(record: dict) -> list[str]:
-        out = []
-        for field in record.get(key) or []:
-            value = field.get("value")
-            if isinstance(value, (dict, list)):
-                value = json.dumps(value, separators=(",", ":"), default=str)
-            out.append(f"{field.get('title')}: {value}")
-        return out
-
-    return entries
-
-
-@reads("selectableValues")
-def _selectable_values(record: dict) -> list[str]:
-    return [
-        f"{v.get('label')} = {v.get('value')}" + (" [archived]" if v.get("isArchived") else "")
-        for v in record.get("selectableValues") or []
-    ]
-
-
-@reads("location.locationSummary")
-def _candidate_location(record: dict) -> str | None:
-    return (record.get("location") or record.get("primaryLocation") or {}).get("locationSummary")
-
-
-@reads("descriptionPlain")
-def _project_description(record: dict) -> str | None:
-    return record.get("descriptionPlain") or record.get("description")
-
-
-@reads("hiringTeam")
-def _hiring_team(record: dict) -> list[str]:
-    return [
-        f"{m.get('email') or m.get('userId')} ({m.get('role')})"
-        for m in record.get("hiringTeam") or []
-    ]
-
-
-@reads("location", "locationId")
-def _job_location(record: dict) -> str | None:
-    """Jobs carry `locationId`; the `location` object only arrives with expand=["location"]."""
-    return (record.get("location") or {}).get("name") or record.get("locationId")
-
-
-@reads("interviewEvents")
-def _event_count(record: dict) -> int:
-    return len(record.get("interviewEvents") or [])
-
-
-@reads("interviewerUserIds")
-def _interviewer_count(record: dict) -> int:
-    return len(record.get("interviewerUserIds") or [])
-
-
-@dataclass(frozen=True)
-class RecordFormat:
-    title: Accessor
-    fields: Sequence[Column]
-    hide: Sequence[str] = ()
-
-
-_COMPUTED = {
-    "linkedin": _linkedin,
-    "social_links": _social_links,
-    "tag_titles": _tag_titles,
-    "emails": _emails,
-    "phones": _phones,
-    "customFields": _custom_field_lines("customFields"),
-    "customFieldEntries": _custom_field_lines("customFieldEntries"),
-    "selectable_values": _selectable_values,
-    "candidate_location": _candidate_location,
-    "project_description": _project_description,
-    "hiring_team": _hiring_team,
-    "job_location": _job_location,
-    "event_count": _event_count,
-    "interviewer_count": _interviewer_count,
-}
-
-
-def _columns(fields: dict) -> list[Column]:
-    """Bind catalog paths and named accessors without evaluating Python from YAML."""
-    columns = []
-    for label, field in fields.items():
-        if isinstance(field, str):
-            columns.append((label, field))
-        else:
-            accessor = _COMPUTED[field["compute"]] if "compute" in field else field["path"]
-            columns.append(
-                (label, accessor, field["width"]) if "width" in field else (label, accessor)
-            )
-    return columns
-
-
-_LIST_FORMATS = {}
-_RECORD_FORMATS = {}
-for name, spec in DEFINITIONS.items():
-    if "fields" not in spec:
-        continue
-    fields = _columns(spec["fields"])
-    if "record" in spec:
-        _RECORD_FORMATS[name] = RecordFormat(spec["record"], fields, spec.get("hide", ()))
-    else:
-        _LIST_FORMATS[name] = (spec.get("table", ROUTES[name].label), fields)
-
-
-def _render(name: str, payload: dict) -> str:
-    if table := _LIST_FORMATS.get(name):
-        return format_list(payload, *table)
-    if record := _RECORD_FORMATS.get(name):
-        return format_record(payload["results"], record.title, record.fields, hide=record.hide)
-    return format_json(payload)
-
-
+logger = logging.getLogger(__name__)
 MAX_OUTPUT_BYTES = 64 * 1024
 _LIST_ALL_MAX_PAGES = 50
 
 
+def _custom_field(field):
+    value = field.get("value")
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, separators=(",", ":"), default=str)
+    return f"{field.get('title')}: {value}"
+
+
+def _items(key, render):
+    return reads(key)(lambda row: [render(item) for item in row.get(key) or []])
+
+
+def _count(key):
+    return reads(key)(lambda row: len(row.get(key) or []))
+
+
+@reads("socialLinks")
+def _linkedin(row):
+    for link in row.get("socialLinks") or []:
+        if str(link.get("type", "")).lower() == "linkedin":
+            return link.get("url")
+
+
+_COMPUTED = {
+    "linkedin": _linkedin,
+    "social_links": _items("socialLinks", lambda s: f"{s.get('type')}: {s.get('url')}"),
+    "tag_titles": _items(
+        "tags", lambda t: t.get("title") or t.get("id") if isinstance(t, dict) else str(t)
+    ),
+    "emails": _items("emailAddresses", lambda e: e.get("value")),
+    "phones": _items("phoneNumbers", lambda p: p.get("value")),
+    "customFields": _items("customFields", _custom_field),
+    "customFieldEntries": _items("customFieldEntries", _custom_field),
+    "selectable_values": _items(
+        "selectableValues",
+        lambda v: (
+            f"{v.get('label')} = {v.get('value')}" + (" [archived]" if v.get("isArchived") else "")
+        ),
+    ),
+    "candidate_location": reads("location.locationSummary")(
+        lambda r: (r.get("location") or r.get("primaryLocation") or {}).get("locationSummary")
+    ),
+    "project_description": reads("descriptionPlain")(
+        lambda r: r.get("descriptionPlain") or r.get("description")
+    ),
+    "hiring_team": _items(
+        "hiringTeam", lambda m: f"{m.get('email') or m.get('userId')} ({m.get('role')})"
+    ),
+    "job_location": reads("location", "locationId")(
+        lambda r: (r.get("location") or {}).get("name") or r.get("locationId")
+    ),
+    "event_count": _count("interviewEvents"),
+    "interviewer_count": _count("interviewerUserIds"),
+}
+RecordFormat = namedtuple("RecordFormat", "title fields hide", defaults=[()])
+
+
+def _column(label, field):
+    if isinstance(field, str):
+        return label, field
+    key = _COMPUTED[field["compute"]] if "compute" in field else field["path"]
+    return (label, key, field["width"]) if "width" in field else (label, key)
+
+
+_LIST_FORMATS, _RECORD_FORMATS = {}, {}
+for name, spec in tools.DEFINITIONS.items():
+    if "fields" in spec:
+        fields = [_column(k, v) for k, v in spec["fields"].items()]
+        if "record" in spec:
+            _RECORD_FORMATS[name] = RecordFormat(spec["record"], fields, spec.get("hide", ()))
+        else:
+            _LIST_FORMATS[name] = (spec.get("table", ROUTES[name].label), fields)
+
+
 def _render_result(name: str, payload: dict) -> str:
     """Put continuation and warning metadata before the potentially long body."""
-    if output_format() == "json":
-        return format_json(
-            {k: v for k, v in payload.items() if k != "results"} | {"results": payload["results"]}
-        )
+    if formatting.output_format() == "json":
+        ordered = payload.copy()
+        ordered["results"] = ordered.pop("results")
+        return format_json(ordered)
     notices = []
     if payload.get("warnings"):
         notices.append("Warning: verify partial results in Ashby.")
@@ -209,47 +112,43 @@ def _render_result(name: str, payload: dict) -> str:
         notices.append("History preview only. Use list_application_history for complete stages.")
     if name == "list_all_candidates" and payload.get("total") and not payload["results"]:
         notices.append("Count only. Rows omitted.")
-    return "\n".join([*notices, f"{ROUTES[name].label}: {_render(name, payload)}"])
+    if table := _LIST_FORMATS.get(name):
+        body = formatting.format_list(payload, *table)
+    elif record := _RECORD_FORMATS.get(name):
+        body = formatting.format_record(payload["results"], *record)
+    else:
+        body = format_json(payload)
+    return "\n".join([*notices, f"{ROUTES[name].label}: {body}"])
 
 
 async def _list_all_candidates(arguments: dict) -> dict:
     """Stop on whole page boundaries so a cursor never skips unseen rows."""
     count_only = arguments.pop("countOnly", False)
+    name = "list_all_candidates"
     response = {}
-    rows = []
-    total = 0
-    warnings = False
-    endpoint = ROUTES["list_all_candidates"].endpoint
-    async for current in pages(endpoint, arguments, _LIST_ALL_MAX_PAGES):
-        warnings = warnings or bool(current.get("warnings"))
-        count = total + len(current["results"])
-        combined = rows if count_only else rows + current["results"]
-        proposal = {
-            "success": True,
-            "total": count,
-            "results": combined,
-            "truncated": bool(current.get("moreDataAvailable")),
-        }
-        if warnings:
+    async for current in reporting.pages(name, arguments, _LIST_ALL_MAX_PAGES):
+        count = response.get("total", 0) + len(current["results"])
+        rows = [] if count_only else response.get("results", []) + current["results"]
+        more = bool(current.get("moreDataAvailable"))
+        proposal = dict(success=True, total=count, results=rows, truncated=more)
+        if response.get("warnings") or current.get("warnings"):
             proposal["warnings"] = True
-        if proposal["truncated"]:
+        if more:
             proposal.update(moreDataAvailable=True, nextCursor=current["nextCursor"])
         elif current.get("syncToken"):
             proposal["syncToken"] = current["syncToken"]
-        preview = visible("list_all_candidates", proposal)
-        if len(_render_result("list_all_candidates", preview).encode()) > MAX_OUTPUT_BYTES:
+        if len(_render_result(name, visible(name, proposal)).encode()) > MAX_OUTPUT_BYTES:
             if not response:
                 raise ToolError("First page too large. Use list_candidates with a smaller limit.")
             return response
         response = proposal
-        total, rows = count, combined
     return response
 
 
 _SPECIAL = {
     "list_all_candidates": _list_all_candidates,
-    "get_outreach_context": outreach,
-    "get_job_funnel": funnel,
+    "get_outreach_context": reporting.outreach,
+    "get_job_funnel": reporting.funnel,
 }
 _DEFAULTS = {
     "list_jobs": {"status": ["Open"]},
@@ -281,12 +180,9 @@ async def _execute(name: str, arguments: dict) -> dict:
         if not await asyncio.to_thread(approvals.consume, key):
             raise ToolError("Independent operator approval required for these exact arguments.")
     if data is not None:
-        filename = os.path.basename(arguments["file_path"])
-        response = await ashby_client._make_multipart_request(
-            route.endpoint,
-            {"candidateId": arguments["candidateId"]},
-            {route.upload: (filename, data)},
-        )
+        files = {route.upload: (os.path.basename(arguments["file_path"]), data)}
+        form = {"candidateId": arguments["candidateId"]}
+        response = await ashby_client._make_multipart_request(route.endpoint, form, files)
         return check_result(response, listing=False)
 
     # Keep JSON writes identical to the approved snapshot.
@@ -321,19 +217,19 @@ async def _execute(name: str, arguments: dict) -> dict:
     return result
 
 
-async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+async def dispatch(name: str, arguments: dict) -> list[types.TextContent]:
     """The sole authorization and validation boundary, including direct calls."""
-    actor = policy.actor().name
-    if name not in ALL_TOOL_NAMES:
+    if name not in ROUTES:
         raise ToolError("Unknown tool")
+    context = f"actor={policy.actor().name} tool={name}"
     token = response_diagnostics.set("")
     try:
-        if reason := tool_blocked_reason(name):
+        if reason := tools.tool_blocked_reason(name):
             raise ToolError(reason)
         try:
             # Validate the exact JSON snapshot used for approval and submission.
             values = json.loads(json.dumps(arguments, allow_nan=False))
-            validate_arguments(name, values)
+            tools.validate_arguments(name, values)
         except (ValueError, TypeError, OverflowError):
             raise ToolError(
                 f"Invalid arguments for {name}. Check required fields, types and bounds."
@@ -345,11 +241,10 @@ async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextConte
                 raise ToolError(
                     "Result too large. Narrow filters, lower limit or request fewer expansions."
                 )
-            text = format_json(
-                {"success": True, "truncated": True, "message": "Write succeeded. Verify in Ashby."}
-            )
+            message = "Write succeeded. Verify in Ashby."
+            text = format_json(dict(success=True, truncated=True, message=message))
     except ToolError as exc:
-        logger.warning("actor=%s tool=%s rejected=%s", actor, name, exc)
+        logger.warning("%s rejected=%s", context, exc)
         raise
     except Exception as exc:
         if isinstance(exc, AshbyAPIError):
@@ -360,12 +255,10 @@ async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextConte
             detail = "Request failed or timed out"
         if name not in READ_ONLY_TOOLS:
             detail += ". Verify the outcome in Ashby before retrying."
-        logger.warning(
-            "actor=%s tool=%s failure=%s %s", actor, name, detail, response_diagnostics.get()
-        )
+        logger.warning("%s failure=%s %s", context, detail, response_diagnostics.get())
         raise ToolError(f"Ashby returned an error for {name}: {detail}") from None
     else:
-        logger.info("actor=%s tool=%s outcome=success %s", actor, name, response_diagnostics.get())
+        logger.info("%s outcome=success %s", context, response_diagnostics.get())
         return [types.TextContent(type="text", text=text)]
     finally:
         response_diagnostics.reset(token)

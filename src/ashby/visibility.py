@@ -15,17 +15,10 @@ _REPORT_FIELDS = frozenset(
     customRequisitionId descriptionPlain
 """.split()
 )
-_SUMMARIES = {
-    "source",
-    "sourceType",
-    "candidate",
-    "job",
-    "currentInterviewStage",
-    "archiveReason",
-    "location",
-    "primaryLocation",
-    "interview",
-}
+_SUMMARIES = (
+    "archiveReason currentInterviewStage candidate source job "
+    "sourceType location primaryLocation interview"
+).split()
 _SUMMARY_FIELDS = {"id", "name", "title", "text", "locationSummary", "isRemote", "type"}
 _METADATA = frozenset(
     "success nextCursor syncToken moreDataAvailable truncated total filteredBy "

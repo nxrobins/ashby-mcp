@@ -7,11 +7,7 @@ import os
 from dotenv import load_dotenv
 from mcp.server import Server
 
-from . import policy
-from .client import ashby_client
-from .formatting import output_format
-from .handlers import dispatch
-from .tools import all_tools
+from . import client, formatting, handlers, policy, tools
 from .transport import run_http, run_stdio
 
 load_dotenv()
@@ -29,14 +25,14 @@ server = Server(
 
 @server.list_tools()
 async def handle_list_tools():
-    return all_tools()
+    return tools.all_tools()
 
 
 @server.call_tool(validate_input=False)
 async def handle_call_tool(name: str, arguments: dict):
     # Let the SDK turn sanitized ToolError exceptions into isError=True results.
-    content = await dispatch(name, arguments)
-    if output_format() == "json":
+    content = await handlers.dispatch(name, arguments)
+    if formatting.output_format() == "json":
         return content, json.loads(content[0].text)
     return content
 
@@ -47,8 +43,7 @@ async def run() -> None:
     # The SDK logs raw session IDs and validation errors, including untrusted input.
     logging.getLogger("mcp.server.sse").setLevel(logging.CRITICAL)
     logging.getLogger("mcp.server.transport_security").setLevel(logging.CRITICAL)
-    if not logging.getLogger().handlers:
-        logging.basicConfig(level=logging.WARNING)
+    logging.basicConfig(level=logging.WARNING)
     try:
         if policy.is_http_transport():
             host = os.getenv("MCP_HOST", "127.0.0.1")
@@ -57,4 +52,4 @@ async def run() -> None:
         else:
             await run_stdio(server)
     finally:
-        await ashby_client.aclose()
+        await client.ashby_client.aclose()

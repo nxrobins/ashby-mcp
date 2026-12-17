@@ -2,45 +2,32 @@
 
 import os
 import stat
+from collections import namedtuple
 from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
+
+from .formatting import output_format
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 SENSITIVE = frozenset(
-    {
-        "list_candidate_client_info",
-        "list_application_feedback",
-        "list_users",
-        "list_candidate_notes",
-        "get_outreach_context",
-    }
+    "list_candidate_client_info list_application_feedback list_users "
+    "list_candidate_notes get_outreach_context".split()
 )
 ADMIN_ONLY = {"anonymize_candidate", "create_custom_field", "list_candidate_client_info"}
-
-
-@dataclass(frozen=True)
-class Actor:
-    name: str
-    role: str
-
-
+Actor = namedtuple("Actor", "name role")
+SHARED = Actor("shared", "reporter")
 session_actor: ContextVar[Actor | None] = ContextVar("session_actor", default=None)
 
 
 def actor() -> Actor:
-    return session_actor.get() or (
-        Actor("shared", "reporter") if is_http_transport() else Actor("local", "admin")
-    )
+    return session_actor.get() or (SHARED if is_http_transport() else Actor("local", "admin"))
 
 
 def env_flag(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    if value.strip().lower() in {"1", "true", "yes", "on"}:
+    value = os.getenv(name, str(default)).strip().lower()
+    if value in {"1", "true", "yes", "on"}:
         return True
-    if value.strip().lower() in {"0", "false", "no", "off"}:
+    if value in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"Invalid boolean for {name}")
 
@@ -62,16 +49,12 @@ def upload_dir() -> str | None:
 
 def validate_settings() -> None:
     read_only_mode()
-    if os.getenv("ASHBY_OUTPUT", "markdown").strip().lower() not in {"json", "markdown"}:
+    if output_format() not in {"json", "markdown"}:
         raise ValueError("ASHBY_OUTPUT must be markdown or json")
     if db := os.getenv("ASHBY_APPROVAL_DB"):
         database = Path(db)
-        if (
-            not database.is_absolute()
-            or not database.parent.is_dir()
-            or database.is_symlink()
-            or (database.exists() and not database.is_file())
-        ):
+        valid = database.is_absolute() and database.parent.is_dir() and not database.is_symlink()
+        if not valid or (database.exists() and not database.is_file()):
             raise ValueError("ASHBY_APPROVAL_DB must be an absolute path in a private directory")
     if root := upload_dir():
         path = Path(root)
@@ -82,8 +65,7 @@ def validate_settings() -> None:
 
 
 def resolve_upload_path(path: str) -> str:
-    root = upload_dir()
-    if not root:
+    if not (root := upload_dir()):
         raise PermissionError("Uploads require ASHBY_UPLOAD_DIR")
     base = os.path.realpath(root)
     target = os.path.realpath(os.path.join(base, path))

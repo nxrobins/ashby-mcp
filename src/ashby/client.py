@@ -18,30 +18,18 @@ RETRYABLE = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 4
 REQUEST_BUDGET = 30
 # Never echo upstream free text, request bodies, filenames or arbitrary error strings.
-SAFE_CODES = {
-    "bad_input",
-    "invalid_input",
-    "not_found",
-    "forbidden",
-    "invalid_cursor",
-    "service_unavailable",
-    "candidate_not_found",
-    "application_not_found",
-    "invalid_api_key",
-    "unauthorized",
-    "rate_limit_exceeded",
-    "insufficient_permissions",
-    "job_not_found",
-    "invalid_sync_token",
-    "duplicate_candidate",
-    "invalid_request",
-}
+SAFE_CODES = frozenset(
+    """
+    bad_input invalid_input not_found forbidden invalid_cursor service_unavailable
+    candidate_not_found application_not_found invalid_api_key unauthorized rate_limit_exceeded
+    insufficient_permissions job_not_found invalid_sync_token duplicate_candidate invalid_request
+""".split()
+)
 
 
 def _request_id(value: object) -> str:
-    if isinstance(value, str) and re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}|[0-9a-fA-F-]{36}", value):
-        return value
-    return "unknown"
+    pattern = r"[0-9A-HJKMNP-TV-Z]{26}|[0-9a-fA-F-]{36}"
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else "unknown"
 
 
 def _version_info(headers: httpx.Headers) -> str:
@@ -75,18 +63,15 @@ class AshbyAPIError(Exception):
 
 def _delay(header: str | None, attempt: int) -> float:
     delay = random.uniform(0, 2 ** (attempt - 1))
-    if header:
-        try:
-            seconds = int(header)
-        except ValueError:
-            try:
-                seconds = (
-                    parsedate_to_datetime(header) - datetime.now(timezone.utc)
-                ).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                return delay
-        return max(delay, seconds)
-    return delay
+    try:
+        return max(delay, int(header or 0))
+    except ValueError:
+        pass
+    try:
+        date = parsedate_to_datetime(header)
+        return max(delay, (date - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return delay
 
 
 class AshbyClient:
@@ -99,11 +84,6 @@ class AshbyClient:
         self.api_key = os.getenv("ASHBY_API_KEY", "").strip()
         return bool(self.api_key)
 
-    def _client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5))
-        return self._http_client
-
     async def aclose(self) -> None:
         if self._http_client is not None:
             await self._http_client.aclose()
@@ -112,42 +92,41 @@ class AshbyClient:
     async def _post(self, endpoint: str, *, read_only: bool = False, **kwargs) -> dict:
         if not self.api_key and not self.connect():
             raise RuntimeError("ASHBY_API_KEY is not configured")
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + REQUEST_BUDGET
-        attempts = MAX_ATTEMPTS if read_only else 1
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5))
+        now = asyncio.get_running_loop().time
+        deadline = now() + REQUEST_BUDGET
+        attempt = 1
         async with timeout(REQUEST_BUDGET):
-            for attempt in range(1, attempts + 1):
-                response = await self._client().post(
+            while True:
+                response = await self._http_client.post(
                     self.base_url + endpoint,
                     auth=(self.api_key, ""),
                     headers={"Ashby-Version": API_VERSION},
                     **kwargs,
                 )
-                response_diagnostics.set(_version_info(response.headers))
-                if response.status_code in RETRYABLE and attempt < attempts:
-                    delay = _delay(response.headers.get("Retry-After"), attempt)
-                    if loop.time() + delay < deadline:
-                        await asyncio.sleep(delay)
-                        continue
-                try:
-                    body = response.json()
-                except ValueError:
-                    body = None
-                if (
-                    not response.is_success
-                    or not isinstance(body, dict)
-                    or body.get("success") is not True
-                ):
-                    raise AshbyAPIError(response.status_code, body, attempt)
-                request_id = _request_id(
-                    body.get("requestId") or response.headers.get("X-Request-Id")
-                )
-                response_diagnostics.set(
-                    f"status={response.status_code} attempts={attempt} request_id={request_id} "
-                    f"{response_diagnostics.get()}"
-                )
-                return body
-        raise AssertionError("unreachable")
+                headers, status = response.headers, response.status_code
+                version = _version_info(headers)
+                response_diagnostics.set(version)
+                if not read_only or status not in RETRYABLE or attempt >= MAX_ATTEMPTS:
+                    break
+                delay = _delay(headers.get("Retry-After"), attempt)
+                if now() + delay >= deadline:
+                    break
+                await asyncio.sleep(delay)
+                attempt += 1
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            success = isinstance(body, dict) and body.get("success") is True
+            if not response.is_success or not success:
+                raise AshbyAPIError(status, body, attempt)
+            request_id = _request_id(body.get("requestId") or headers.get("X-Request-Id"))
+            response_diagnostics.set(
+                f"status={status} attempts={attempt} request_id={request_id} {version}"
+            )
+            return body
 
     async def _make_request(self, endpoint: str, data: dict, *, read_only: bool = False) -> dict:
         return await self._post(endpoint, json=data, read_only=read_only)

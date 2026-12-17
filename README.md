@@ -109,7 +109,9 @@ The wheel smoke check resolves compatible dependency ranges. Use the frozen chec
 
 ### Change a tool
 
-[The catalog](src/ashby/catalog.yaml) defines each tool's route, effect, input schema, help text and Markdown fields. Shared YAML anchors cover pagination, nested inputs and common columns. The server loads this bundled file once. It closes input objects to unexpected fields and uses the declared effect for MCP annotations and retry policy. Only `read` allows retries. Keep the HTTP wire examples independent of the catalog and review role restrictions and output fields whenever a route changes.
+[The catalog](src/ashby/catalog.yaml) defines each tool's route, effect, input schema, help text and Markdown fields. Each `route` lists the tool name, effect, endpoint, result label and optional multipart field, in that order. A `null` endpoint marks a report that calls other routes. In `properties`, a plain string is the description of a string parameter. Use JSON Schema for other types or constraints. Shared YAML anchors cover pagination, nested inputs and common columns.
+
+The server loads this bundled file once. It closes input objects to unexpected fields and uses the declared effect for MCP annotations and retry policy. Only `read` allows retries. Keep the HTTP wire examples independent of the catalog and review role restrictions and output fields whenever a route changes.
 
 [The snapshot](openapi.json) keeps every referenced endpoint and its transitive schema dependencies for offline testing. Use the [full published specification](https://developers.ashbyhq.com/openapi/ashby-api.json) to discover new endpoints. After changing a route or upgrading the API version, refresh and review the local snapshot.
 

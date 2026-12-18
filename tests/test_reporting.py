@@ -66,6 +66,42 @@ async def test_funnel_deduplicates_reentry_and_traverses_every_page(httpx_mock, 
 
 
 @pytest.mark.parametrize(
+    "path", ["/application.list", "/application.listHistory", "/candidate.list"]
+)
+@pytest.mark.parametrize("flag", [None, False, True], ids=["missing", "false", "true"])
+async def test_cursor_requires_explicit_continuation(path, flag, respond, httpx_mock, call_tool):
+    app = {"id": "a", "job": {"id": "j"}}
+    visit = {"id": "visit", "stageId": "stage"}
+    export = path == "/candidate.list"
+    tool = "list_all_candidates" if export else "get_job_funnel"
+    args = {"countOnly": True} if export else {"jobId": "j"}
+    if path == "/application.listHistory":
+        respond([app], path="/application.list")
+
+    # Empty pages can have continuations. A single visit can also look complete.
+    metadata = {} if flag is None else {"moreDataAvailable": flag}
+    first = [{"id": "initial", "stageId": "initial"}] if path == "/application.listHistory" else []
+    respond(first, path=path, nextCursor="next", **metadata)
+    if flag is not True:
+        with pytest.raises(ToolError, match="Inconsistent pagination"):
+            await dispatch(tool, args)
+        return
+
+    if export:
+        respond([{"id": "c"}], path=path, moreDataAvailable=False)
+    else:
+        if path == "/application.list":
+            respond([app], path=path, moreDataAvailable=False)
+        respond([visit], path="/application.listHistory", moreDataAvailable=False)
+    result = await call_tool(tool, args)
+    assert (result["total"] if export else result["results"]["applications"]) == 1
+    if path == "/application.listHistory":
+        assert len(result["results"]["stages"]) == 2
+    pages = [r for r in httpx_mock.get_requests() if r.url.path == path]
+    assert [json.loads(r.content).get("cursor") for r in pages] == [None, "next"]
+
+
+@pytest.mark.parametrize(
     "invalid",
     [
         {},

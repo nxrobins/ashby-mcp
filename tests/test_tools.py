@@ -1,8 +1,9 @@
+import json
 import pathlib
 import re
 
 from ashby.handlers import _DEFAULTS, _LOCAL_FIELDS, _SPECIAL
-from ashby.tools import _CATALOG, DEFINITIONS, READ_ONLY_TOOLS, ROUTES
+from ashby.tools import _CATALOG, DEFINITIONS, READ_ONLY_TOOLS, ROUTES, validate_arguments
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCHEMAS = {tool.name: tool.inputSchema for tool in _CATALOG}
@@ -17,6 +18,18 @@ def test_readme_tool_count_matches_registry():
     readme = (REPO_ROOT / "README.md").read_text()
     match = re.search(r"(\d+) tools across", readme)
     assert match and int(match.group(1)) == len(_CATALOG)
+
+
+def test_migration_examples_match_tool_inputs():
+    guide = (REPO_ROOT / "MIGRATION.md").read_text()
+    examples = json.loads(guide.split("```json\n", 1)[1].split("```", 1)[0])
+    assert {
+        "update_interview_schedule",
+        "update_candidate",
+        "set_custom_field_value",
+    } <= examples.keys()
+    for name, arguments in examples.items():
+        validate_arguments(name, arguments)
 
 
 def test_required_fields_mirror_ashby_spec():

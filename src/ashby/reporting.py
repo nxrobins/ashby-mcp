@@ -19,10 +19,12 @@ def check_result(payload: dict, *, listing: bool, cursor: str | None = None) -> 
             raise ToolError("Invalid upstream list. No totals available.")
         if not isinstance(payload.get("moreDataAvailable", False), bool):
             raise ToolError("Invalid pagination state")
+        next_page = payload.get("nextCursor")
         if payload.get("moreDataAvailable"):
-            next_page = payload.get("nextCursor")
             if not isinstance(next_page, str) or not next_page.strip() or next_page == cursor:
                 raise ToolError("Incomplete upstream page. Missing or repeated cursor.")
+        elif next_page is not None:
+            raise ToolError("Inconsistent pagination state. No totals available.")
     elif not isinstance(results, dict):
         raise ToolError("Invalid upstream record. Verify the result in Ashby.")
     return payload

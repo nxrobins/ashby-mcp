@@ -1,6 +1,6 @@
 # Ashby MCP Server
 
-Connect an MCP client to the [Ashby recruiting API](https://developers.ashbyhq.com/) over local stdio or authenticated HTTP with server-sent events (SSE). Start with a dedicated, read-only Ashby key. **Upgrading from 0.1?** Review the [breaking changes](CHANGELOG.md) before restarting a deployment.
+Connect an MCP client to the [Ashby recruiting API](https://developers.ashbyhq.com/) over local stdio or authenticated HTTP with server-sent events (SSE). Start with a dedicated, read-only Ashby key. **Upgrading from 0.1?** Review the [breaking changes](CHANGELOG.md) and follow the [migration guide](MIGRATION.md) before restarting a deployment.
 
 ## What's included
 
@@ -123,6 +123,8 @@ uv run --frozen python scripts/refresh_openapi.py /tmp/ashby-api.json
 uv run --frozen pytest tests/test_spec_alignment.py
 ```
 
-Before a release, update the package version and lock, review [notices](NOTICE.md), run CI and tag the reviewed commit `vX.Y.Z`. Record the full SHA alongside deployment settings. Upgrade by repeating the frozen installation at that SHA and running the reporting smoke check. To roll back, restore the last approved SHA and compatible settings, rebuild from its lockfile and repeat verification. Keep writes disabled throughout rollback.
+Before a release, update the package version and lock, review [notices](NOTICE.md), run CI and tag the reviewed commit `vX.Y.Z`. Record the full SHA alongside deployment settings. Upgrade by repeating the frozen installation at that SHA and running the reporting smoke check.
+
+**Rolling back to 0.1.0?** Isolate clients and set `ASHBY_READ_ONLY=1` before starting the old server. Its shared HTTP token can expose sensitive reads even with writes disabled. Follow the [rollback steps](MIGRATION.md#roll-back) to restore the previous access controls, health checks and JSON parser before reconnecting clients.
 
 Based on [Nicolas Thouzeau's mcp-ashby](https://github.com/thnico/mcp-ashby). See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
